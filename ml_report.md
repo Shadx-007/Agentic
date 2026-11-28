@@ -15,9 +15,9 @@ We evaluate 5 models using identical **Stratified 5-Fold Cross-Validation** (`N 
 
 **Slice Calibration by Source (`LogisticRegression` OOF):** `SATELLITE` (N=170, true=0.700, mean_pred=0.689, AUC=0.717), `DRONE` (N=142, true=0.613, mean_pred=0.602, AUC=0.780), `SIGINT` (N=148, true=0.399, mean_pred=0.395, AUC=0.677), `INFORMANT` (N=140, true=0.179, mean_pred=0.190, AUC=0.758).
 
-**Confusion Matrix (`LogisticRegression`):** At naive `tau = 0.50`: `[[235, 75], [77, 213]]`. At cost-optimal `tau* = 0.64`: false positives drop substantially (shown in `plots/ml_classifier_evaluation.png`).
+**Confusion Matrix (`LogisticRegression`):** At naive `tau = 0.50`: `[[235, 75], [77, 213]]`. At cost-optimal `tau* = 0.64`: false positives drop substantially (shown in `ml/plots/ml_classifier_evaluation.png`).
 
-![Classifier ROC, Confusion Matrix, and Cost Threshold Curve](plots/ml_classifier_evaluation.png)
+![Classifier ROC, Confusion Matrix, and Cost Threshold Curve](ml/plots/ml_classifier_evaluation.png)
 
 ---
 
@@ -39,4 +39,4 @@ $$\tau^* = \frac{C_{\text{FP}}}{C_{\text{FP}} + C_{\text{FN}}}$$
 2. **Signal Strength Regression (`ping_calibration.csv`, N=200):** 5-Fold CV compares `LinearRegression` (**RMSE = 0.4744 cells**, MAE = 0.3856, **R² = 0.9729**), `Ridge` (RMSE = 0.4746, R² = 0.9729), and `Poly2_Ridge` (RMSE = 0.4822, R² = 0.9720). Predicting $\hat{d}_i$ on the 5 `listening_posts.csv` sensors and evaluating Gaussian grid-likelihood trilateration $\mathcal{L}(r,c) \propto \exp(-\sum_i (\|(r,c)-p_i\|_2 - \hat{d}_i)^2 / 2\sigma^2)$ places peak probability **0.887** directly on `(8,1)` in `map_B` (0.983 after fusing SIGINT + scored intel).
 3. **Rule 1 (Sensors Beat Intel):** Live KB hard deductions override priors at every step (`mine_belief = 0.0/1.0`, eliminated `file_belief = 0.0`), and contradicted `intel_live.csv` reports are flagged and dropped.
 
-![Calibration Regression and Spatial Trilateration + DBSCAN Fusion](plots/ml_spatial_fusion.png)
+![Calibration Regression and Spatial Trilateration + DBSCAN Fusion](ml/plots/ml_spatial_fusion.png)

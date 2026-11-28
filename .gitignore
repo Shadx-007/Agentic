@@ -1,0 +1,30 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS junk
+Thumbs.db
+.DS_Store
+
+# Temporary downloads
+*.crdownload
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+
+# Logs (generated at runtime)
+trace.log

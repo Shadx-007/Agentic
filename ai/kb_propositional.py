@@ -1,10 +1,10 @@
 """
 Level 1 Propositional Logic Knowledge Base and custom SAT/DPLL/Resolution engine
-for Operation DEAD DROP.
+for Operation DEAD DROP (`ai/kb_propositional.py`).
 
 No external SAT/logic libraries (z3, pysat, sympy.logic, pyDatalog) are used.
 Implements:
-  - Full propositional encoding of Mine_r_c and File_r_c across the 8x8 grid
+  - Propositional encoding of Mine_r_c and File_r_c across the 8x8 grid
   - Percept TELLs (Tremor, Signal STRONG/WEAK/NONE, Visited, FoundFile)
   - Iterative unit propagation + global mine-count bounds (3..5 mines)
   - Frontier-scoped component-decomposed DPLL / backtracking model counter
@@ -16,8 +16,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from itertools import combinations
-import math
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from sim import MP, SIZE, manhattan, neighbours
@@ -48,7 +46,6 @@ class PropositionalKB:
     """
 
     def __init__(self) -> None:
-        # Symbol table: integer literal IDs (+/-) for fast CNF operations
         self._sym_to_id: Dict[str, int] = {}
         self._id_to_sym: Dict[int, str] = {}
         self._mine_var: Dict[Cell, int] = {}
@@ -56,34 +53,27 @@ class PropositionalKB:
 
         for cell in ALL_CELLS:
             r, c = cell
-            m_name = f"Mine_{r}_{c}"
-            f_name = f"File_{r}_{c}"
-            self._mine_var[cell] = self._register_symbol(m_name)
-            self._file_var[cell] = self._register_symbol(f_name)
+            self._mine_var[cell] = self._register_symbol(f"Mine_{r}_{c}")
+            self._file_var[cell] = self._register_symbol(f"File_{r}_{c}")
 
-        # Reverse lookup from variable ID to ("Mine"|"File", cell)
         self._var_info: Dict[int, Tuple[str, Cell]] = {}
         for cell, vid in self._mine_var.items():
             self._var_info[vid] = ("Mine", cell)
         for cell, vid in self._file_var.items():
             self._var_info[vid] = ("File", cell)
 
-        # CNF clause store: each clause is frozenset[int]
         self.clauses: List[FrozenSet[int]] = []
         self._clause_set: Set[FrozenSet[int]] = set()
         self.clause_sources: Dict[FrozenSet[int], str] = {}
 
-        # Structured sensor observations for compact DPLL + reporting
         self.visited: Set[Cell] = set()
         self.tremor_obs: Dict[Cell, bool] = {}
         self.signal_obs: Dict[Cell, str] = {}
         self.has_file: bool = False
         self.found_file_cell: Optional[Cell] = None
 
-        # Active tremor constraints: list of (observer_cell, tuple_of_neighbor_cells)
         self._tremor_clauses_cells: List[Tuple[Cell, Tuple[Cell, ...]]] = []
 
-        # Cached unit/DPLL state
         self._mine_known: Dict[Cell, bool] = {}
         self._file_known: Dict[Cell, bool] = {}
         self._proven_safe: Set[Cell] = set()
@@ -112,7 +102,6 @@ class PropositionalKB:
     def add_clause(self, lits: Iterable[int], source: str) -> bool:
         """Add a clause (skipping tautologies and duplicates). Returns True if new."""
         lit_set = set(lits)
-        # Check tautology: x and -x both present
         for l in lit_set:
             if -l in lit_set:
                 return False
@@ -126,35 +115,28 @@ class PropositionalKB:
 
     def _init_domain_axioms(self) -> None:
         """Encode immutable rules of Operation DEAD DROP."""
-        # MP and its two immediate neighbors are always mine-free
         for safe_cell in ((1, 1), (1, 2), (2, 1)):
             self.add_clause([-self._mine_var[safe_cell]], "Axiom_StartClear")
             self._mine_known[safe_cell] = False
             self._proven_safe.add(safe_cell)
 
-        # MP never hides the file (agent starts at MP without file)
         self.add_clause([-self._file_var[MP]], "Axiom_FileNotAtMP")
         self._file_known[MP] = False
         self._file_candidates.discard(MP)
 
-        # Mutual exclusion: ~(Mine_r_c & File_r_c) == (~Mine_r_c v ~File_r_c)
         for cell in ALL_CELLS:
             self.add_clause(
                 [-self._mine_var[cell], -self._file_var[cell]],
                 f"Axiom_Mutex_{cell[0]}_{cell[1]}",
             )
 
-        # At least one file cell globally
         self.add_clause(
             [self._file_var[c] for c in ALL_CELLS if c != MP],
             "Axiom_AtLeastOneFile",
         )
 
     def tell_percept(self, percept: dict) -> List[str]:
-        """
-        Update KB with a new percept from sim.reset() or sim.step().
-        Returns a list of newly asserted human-readable facts/clauses.
-        """
+        """Update KB with a new percept from sim.reset() or sim.step()."""
         pos: Cell = tuple(percept["pos"])
         tremor: bool = bool(percept["tremor"])
         signal: str = str(percept["signal"])
@@ -166,7 +148,6 @@ class PropositionalKB:
         self.visited.add(pos)
 
         if not alive:
-            # Agent stepped on a mine
             if self.add_clause([self._mine_var[pos]], f"Observed_Mine_{pos[0]}_{pos[1]}"):
                 added_msgs.append(f"Mine_{pos[0]}_{pos[1]}")
             self._mine_known[pos] = True
@@ -174,18 +155,15 @@ class PropositionalKB:
             self._proven_safe.discard(pos)
             return added_msgs
 
-        # Alive at pos => ~Mine_pos
         if self.add_clause([-self._mine_var[pos]], f"Visited_Alive_{pos[0]}_{pos[1]}"):
             added_msgs.append(f"~Mine_{pos[0]}_{pos[1]}")
         self._mine_known[pos] = False
         self._proven_safe.add(pos)
 
-        # Tremor constraints
         if pos not in self.tremor_obs:
             self.tremor_obs[pos] = tremor
             nbrs = tuple(neighbours(pos))
             if not tremor:
-                # ~Tremor => AND(~Mine_n)
                 src = f"NoTremor_{pos[0]}_{pos[1]}"
                 for n in nbrs:
                     if self.add_clause([-self._mine_var[n]], src):
@@ -193,14 +171,12 @@ class PropositionalKB:
                     self._mine_known[n] = False
                     self._proven_safe.add(n)
             else:
-                # Tremor => OR(Mine_n)
                 src = f"Tremor_{pos[0]}_{pos[1]}"
                 lits = [self._mine_var[n] for n in nbrs]
                 if self.add_clause(lits, src):
                     added_msgs.append(self.clause_to_str(lits))
                 self._tremor_clauses_cells.append((pos, nbrs))
 
-        # File / Signal constraints
         if has_file:
             self.has_file = True
             if last_result == "FOUND_FILE" or self.found_file_cell is None:
@@ -215,7 +191,6 @@ class PropositionalKB:
                         self._file_known[c] = False
                 self._file_candidates = {pos}
         else:
-            # Did not pick up file here => ~File_pos
             if self.add_clause([-self._file_var[pos]], f"Visited_NoFile_{pos[0]}_{pos[1]}"):
                 added_msgs.append(f"~File_{pos[0]}_{pos[1]}")
             self._file_known[pos] = False
@@ -266,13 +241,11 @@ class PropositionalKB:
         mine_assign: Dict[Cell, bool] = dict(self._mine_known)
         file_assign: Dict[Cell, bool] = dict(self._file_known)
 
-        # Step 1: Fixpoint Unit Propagation
         changed = True
         contradiction = False
         while changed:
             changed = False
 
-            # Mutual exclusion: File_c => ~Mine_c, Mine_c => ~File_c
             for cell in ALL_CELLS:
                 if file_assign.get(cell) is True:
                     if mine_assign.get(cell) is True:
@@ -287,7 +260,6 @@ class PropositionalKB:
                         file_assign[cell] = False
                         changed = True
 
-            # ExactlyOne(File) when file not yet found
             if not self.has_file:
                 f_cands = [c for c in ALL_CELLS if file_assign.get(c) is not False]
                 if len(f_cands) == 0:
@@ -301,7 +273,6 @@ class PropositionalKB:
                                 file_assign[other] = False
                         changed = True
 
-            # Active tremor clause unit propagation
             for _, nbrs in self._tremor_clauses_cells:
                 if any(mine_assign.get(n) is True for n in nbrs):
                     continue
@@ -312,7 +283,6 @@ class PropositionalKB:
                     mine_assign[unk[0]] = True
                     changed = True
 
-            # Global mine count bounds [MIN_MINES, MAX_MINES]
             known_m = sum(1 for v in mine_assign.values() if v is True)
             unk_cells = [c for c in ALL_CELLS if c not in mine_assign]
             if known_m > MAX_MINES or known_m + len(unk_cells) < MIN_MINES:
@@ -326,7 +296,6 @@ class PropositionalKB:
                     mine_assign[c] = True
                 changed = True
 
-        # Persist unit-propagated deductions back to KB CNF
         for c, val in mine_assign.items():
             if c not in self._mine_known:
                 self._mine_known[c] = val
@@ -354,7 +323,6 @@ class PropositionalKB:
                 contradiction=True,
             )
 
-        # Step 2: Build active tremor constraints over unknown cells
         active_clauses: List[Tuple[Cell, ...]] = []
         seen_ac: Set[FrozenSet[Cell]] = set()
         for _, nbrs in self._tremor_clauses_cells:
@@ -366,7 +334,6 @@ class PropositionalKB:
                 seen_ac.add(f_unk)
                 active_clauses.append(unk)
 
-        # Connected components of frontier variables
         adj: Dict[Cell, Set[Cell]] = defaultdict(set)
         frontier_vars: Set[Cell] = set()
         for cl in active_clauses:
@@ -399,7 +366,6 @@ class PropositionalKB:
         unknown_all = [c for c in ALL_CELLS if c not in mine_assign]
         unconstrained_cells = [c for c in unknown_all if c not in frontier_vars]
 
-        # Prior probabilities per unknown cell (clipped safely away from 0/1)
         default_prior = max(
             0.01,
             min(0.5, (4.0 - known_mines_count) / max(1, len(unknown_all))),
@@ -409,11 +375,9 @@ class PropositionalKB:
             p = mine_priors.get(c, default_prior) if mine_priors else default_prior
             priors[c] = min(0.95, max(0.01, float(p)))
 
-        # Step 3: Enumerate valid DPLL models per component
         max_rem_mines = MAX_MINES - known_mines_count
         min_rem_mines = max(0, MIN_MINES - known_mines_count)
 
-        # Map each component to its list of valid models: (assignment_dict, k_mines, weight)
         comp_models: List[List[Tuple[Tuple[int, ...], int, float]]] = []
         comp_var_lists: List[List[Cell]] = []
         exact_all = True
@@ -432,18 +396,14 @@ class PropositionalKB:
                 )
                 comp_models.append(models)
             else:
-                # Fallback for unexpectedly huge coupled component: DPLL SAT + importance sampling
                 exact_all = False
                 models = self._sample_large_component(
                     comp, comp_clauses, max_rem_mines, priors, n_samples=1500
                 )
                 comp_models.append(models)
 
-        # Step 4: Global mine-count DP across components + unconstrained cells
-        # Count distribution over unconstrained cells: dp_unconst[k] = total prior weight for k mines
         dp_unconst = self._unconstrained_mine_dp(unconstrained_cells, priors, max_rem_mines)
 
-        # Compute weight distribution per component: comp_k_weights[i][k] = sum of model weights with k mines
         comp_k_weights: List[Dict[int, float]] = []
         for models in comp_models:
             kw: Dict[int, float] = defaultdict(float)
@@ -451,12 +411,10 @@ class PropositionalKB:
                 kw[k] += w
             comp_k_weights.append(kw)
 
-        # Total posterior marginals
         posteriors: Dict[Cell, float] = {
             c: (1.0 if val else 0.0) for c, val in mine_assign.items()
         }
 
-        # For each component i, compute DP of all OTHER components + unconstrained cells
         n_comp = len(comp_models)
         for i in range(n_comp):
             other_dp: Dict[int, float] = dict(dp_unconst)
@@ -473,7 +431,6 @@ class PropositionalKB:
             var_seen_false = [False] * len(var_list)
 
             for assign_bits, k_i, w_i in models:
-                # Sum weights of valid completions for remaining mine counts in [min_rem - k_i, max_rem - k_i]
                 comp_valid_w = 0.0
                 lo = min_rem_mines - k_i
                 hi = max_rem_mines - k_i
@@ -506,13 +463,11 @@ class PropositionalKB:
                 for cell in var_list:
                     posteriors[cell] = priors[cell]
 
-        # Compute exact posterior for unconstrained cells
         all_comp_dp: Dict[int, float] = {0: 1.0}
         for kw in comp_k_weights:
             all_comp_dp = self._convolve_k_dp(all_comp_dp, kw, max_rem_mines)
 
         if unconstrained_cells:
-            # For unconstrained cell c, compute DP without c, then combine
             for c in unconstrained_cells:
                 p_c = priors[c]
                 dp_without_c = self._unconstrained_mine_dp(
@@ -537,7 +492,6 @@ class PropositionalKB:
                 else:
                     posteriors[c] = p_c
 
-        # Persist newly entailed Safe / Mine cells from DPLL
         for c, val in mine_assign.items():
             if c not in self._mine_known:
                 self._mine_known[c] = val
@@ -548,7 +502,6 @@ class PropositionalKB:
         self._proven_mines = {c for c, v in mine_assign.items() if v is True}
         self._file_candidates = set(file_candidates)
 
-        # If DPLL revealed a proven mine among file_candidates, eliminate it
         for m_cell in self._proven_mines:
             if m_cell in self._file_candidates and not self.has_file:
                 self._file_candidates.discard(m_cell)
@@ -581,16 +534,11 @@ class PropositionalKB:
         priors: Dict[Cell, float],
         file_candidates: Set[Cell],
     ) -> List[Tuple[Tuple[int, ...], int, float]]:
-        """
-        DPLL backtracking with unit propagation to enumerate all satisfying
-        assignments of a coupled frontier tremor component.
-        """
         n = len(comp_vars)
         idx_map = {c: i for i, c in enumerate(comp_vars)}
         clauses_idx: List[Tuple[int, ...]] = [
             tuple(idx_map[c] for c in cl) for cl in comp_clauses
         ]
-        # Mutual exclusion check if ALL remaining file candidates lie inside this component
         fc_indices: Optional[Tuple[int, ...]] = None
         if file_candidates and file_candidates.issubset(idx_map.keys()):
             fc_indices = tuple(idx_map[c] for c in file_candidates)
@@ -598,14 +546,13 @@ class PropositionalKB:
         p_true = [priors[c] for c in comp_vars]
         p_false = [1.0 - priors[c] for c in comp_vars]
 
-        # Var-to-clauses adjacency for fast unit propagation
         var_clauses: List[List[int]] = [[] for _ in range(n)]
         for ci, cl in enumerate(clauses_idx):
             for vi in cl:
                 var_clauses[vi].append(ci)
 
         results: List[Tuple[Tuple[int, ...], int, float]] = []
-        assign = [-1] * n  # -1 = unassigned, 0 = False, 1 = True
+        assign = [-1] * n
 
         def propagate_and_search(k_mines: int) -> None:
             if k_mines > max_mines:
@@ -613,7 +560,6 @@ class PropositionalKB:
             trail: List[int] = []
             queue: List[int] = []
 
-            # Initial unit scan over unsatisfied clauses
             for cl in clauses_idx:
                 sat = False
                 unk_v = -1
@@ -639,7 +585,6 @@ class PropositionalKB:
                                 assign[tv] = -1
                             return
 
-            # If k_mines hits max_mines, all unassigned vars must be 0
             if k_mines == max_mines:
                 for vi in range(n):
                     if assign[vi] == -1:
@@ -647,7 +592,6 @@ class PropositionalKB:
                         trail.append(vi)
                         queue.append(vi)
 
-            # Check affected clauses from newly assigned variables
             q_idx = 0
             conflict = False
             while q_idx < len(queue) and not conflict:
@@ -680,7 +624,6 @@ class PropositionalKB:
                                 break
 
             if not conflict:
-                # Pick next unassigned variable (most constrained first)
                 best_v = -1
                 best_deg = -1
                 for vi in range(n):
@@ -691,7 +634,6 @@ class PropositionalKB:
                             best_v = vi
 
                 if best_v == -1:
-                    # Check file candidate constraint if applicable
                     valid_fc = True
                     if fc_indices is not None:
                         if all(assign[fi] == 1 for fi in fc_indices):
@@ -702,7 +644,6 @@ class PropositionalKB:
                             w *= p_true[vi] if val == 1 else p_false[vi]
                         results.append((tuple(assign), k_mines, w))
                 else:
-                    # Branch 0 (safe) then 1 (mine)
                     assign[best_v] = 0
                     propagate_and_search(k_mines)
                     assign[best_v] = 1
@@ -723,7 +664,6 @@ class PropositionalKB:
         priors: Dict[Cell, float],
         n_samples: int = 1500,
     ) -> List[Tuple[Tuple[int, ...], int, float]]:
-        """Fallback importance sampler if a coupled component exceeds 18 variables."""
         import random
 
         rng = random.Random(42)
@@ -739,7 +679,6 @@ class PropositionalKB:
             if all(any(bits[vi] == 1 for vi in cl) for cl in clauses_idx):
                 models.append((tuple(bits), k, 1.0))
         if not models:
-            # Ensure at least one fallback model
             bits = [0] * n
             for cl in clauses_idx:
                 if not any(bits[vi] == 1 for vi in cl):
@@ -751,7 +690,6 @@ class PropositionalKB:
     def _unconstrained_mine_dp(
         cells: Sequence[Cell], priors: Dict[Cell, float], max_k: int
     ) -> Dict[int, float]:
-        """Poisson-binomial DP for total prior weight of k mines in unconstrained cells."""
         dp: Dict[int, float] = {0: 1.0}
         for c in cells:
             p = priors[c]
@@ -776,10 +714,6 @@ class PropositionalKB:
                     out[ks] += w1 * w2
         return dict(out)
 
-    # ------------------------------------------------------------------
-    # Propositional Resolution Refutation Prover
-    # ------------------------------------------------------------------
-
     def prove_by_resolution(
         self,
         var_type: str,
@@ -789,10 +723,7 @@ class PropositionalKB:
     ) -> Tuple[bool, List[str]]:
         """
         Prove a literal (e.g. ~Mine_3_4, Mine_4_6, File_8_1) by propositional
-        resolution refutation.
-        Negates the goal, selects relevant local clauses, and searches for
-        the empty clause □ via unit-first set-of-support resolution.
-        Returns (proven: bool, proof_steps: list[str]).
+        resolution refutation from raw axiom and sensor clauses.
         """
         if var_type == "Mine":
             goal_lit = self._mine_var[cell] if truth_value else -self._mine_var[cell]
@@ -804,7 +735,6 @@ class PropositionalKB:
         neg_goal = frozenset([-goal_lit])
         target_var = abs(goal_lit)
 
-        # Select relevant clauses: unit clauses + clauses within 3 hops of target_var
         relevant_vars: Set[int] = {target_var}
         for _ in range(3):
             expand: Set[int] = set()
@@ -814,8 +744,6 @@ class PropositionalKB:
                         expand.add(abs(l))
             relevant_vars |= expand
 
-        # Keep small/relevant raw axiom & percept clauses (exclude cached UnitProp/DPLL memos
-        # so resolution produces genuine multi-step sensor-to-refutation proofs).
         base_clauses: List[FrozenSet[int]] = []
         for cl in self.clauses:
             src = self.clause_sources.get(cl, "")
@@ -828,7 +756,6 @@ class PropositionalKB:
             elif var_type == "File" and src.startswith("Axiom_AtLeastOneFile"):
                 base_clauses.append(cl)
 
-        # Track derivation provenance: clause -> (idx, source_or_parents)
         all_cl: List[FrozenSet[int]] = []
         cl_index: Dict[FrozenSet[int], int] = {}
         parents: Dict[int, Tuple[str, Optional[Tuple[int, int]]]] = {}
@@ -847,15 +774,12 @@ class PropositionalKB:
 
         neg_idx = register(neg_goal, f"NegatedGoal(~{self.lit_to_str(goal_lit)})")
 
-        # Unit-first set-of-support resolution queue
         sos_indices: List[int] = [neg_idx]
-        # Also seed any unit clauses that resolve directly with clauses containing target_var
         for i, cl in enumerate(all_cl):
             if len(cl) <= 4 and (goal_lit in cl or -goal_lit in cl):
                 if i not in sos_indices:
                     sos_indices.append(i)
 
-        # Fast index: literal -> list of clause indices containing literal
         lit_to_clauses: Dict[int, List[int]] = defaultdict(list)
         for i, cl in enumerate(all_cl):
             for l in cl:
@@ -864,25 +788,19 @@ class PropositionalKB:
         steps = 0
         empty_idx: Optional[int] = None
 
-        # Prioritize shortest clauses (unit resolution first)
-        sos_set = set(sos_indices)
         while sos_indices and steps < max_steps:
-            # Pop shortest clause from SOS
             sos_indices.sort(key=lambda idx: len(all_cl[idx]))
             ci = sos_indices.pop(0)
             c1 = all_cl[ci]
 
             for l in c1:
                 candidates = list(lit_to_clauses.get(-l, []))
-                # Prefer shorter partner clauses
                 candidates.sort(key=lambda idx: len(all_cl[idx]))
                 for cj in candidates:
                     c2 = all_cl[cj]
-                    # Check single-literal resolution (skip tautological resolvents)
                     resolvent_set = (c1 - {l}) | (c2 - {-l})
                     if any(-rl in resolvent_set for rl in resolvent_set):
                         continue
-                    # Limit clause growth to stay crisp
                     if len(resolvent_set) > 8 and len(c1) > 1 and len(c2) > 1:
                         continue
                     resolvent = frozenset(resolvent_set)
@@ -895,7 +813,6 @@ class PropositionalKB:
                             empty_idx = rk
                             break
                         sos_indices.append(rk)
-                        sos_set.add(rk)
                     if steps >= max_steps:
                         break
                 if empty_idx is not None or steps >= max_steps:
@@ -906,7 +823,6 @@ class PropositionalKB:
         if empty_idx is None:
             return False, []
 
-        # Reconstruct minimal proof DAG topologically
         needed: Set[int] = set()
         stack = [empty_idx]
         while stack:

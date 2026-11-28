@@ -1,6 +1,6 @@
 """
 Level 2 First-Order Logic (FOL) Knowledge Base, Unification, Forward Chaining,
-Backward Chaining, and Resolution Proof Formatter for Operation DEAD DROP.
+Backward Chaining, and Resolution Proof Formatter (`ai/kb_fol.py`).
 
 No external logic engines (pyDatalog, z3, pysat, sympy.logic) are used.
 Implements from scratch:
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from sim import MP, SIZE, manhattan, neighbours
 
@@ -30,7 +30,7 @@ ALL_CELLS: Tuple[Cell, ...] = tuple(
 
 @dataclass(frozen=True)
 class Atom:
-    """First-order atomic predicate, e.g. Atom('Safe', ((3, 4),)) or Atom('Adjacent', ('x', 'y'))."""
+    """First-order atomic predicate, e.g. Atom('Safe', ((3, 4),))."""
     pred: str
     args: Tuple[Any, ...]
 
@@ -56,15 +56,8 @@ class HornRule:
         return f"[{self.name}] {self.head} <= {rhs}"
 
 
-# ----------------------------------------------------------------------
-# Unification & Substitution (with Occurs Check)
-# ----------------------------------------------------------------------
-
 def is_variable(x: Any) -> bool:
-    """
-    A FOL variable is a lowercase identifier string (e.g. 'x', 'y', 'a', '?x').
-    Ground constants are (r, c) tuples, ints, or uppercase/prefixed strings.
-    """
+    """Return True if `x` is a FOL variable (lowercase identifier or ?-prefixed)."""
     if not isinstance(x, str) or not x:
         return False
     if x.startswith("?"):
@@ -118,10 +111,7 @@ def unify_var(var: str, x: Any, subst: Dict[str, Any]) -> Optional[Dict[str, Any
 
 
 def unify(x: Any, y: Any, subst: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """
-    Standard Robinson unification algorithm with occurs check.
-    Returns a unified substitution dict or None if unification fails.
-    """
+    """Standard Robinson unification algorithm with occurs check."""
     if subst is None:
         subst = {}
     if x == y:
@@ -158,7 +148,7 @@ def _collect_vars(expr: Any, out: Set[str]) -> None:
 
 
 def standardize_apart(rule: HornRule, counter: int) -> HornRule:
-    """Rename all variables in `rule` with a unique suffix to avoid variable capture."""
+    """Rename all variables in `rule` with a unique suffix to prevent capture."""
     vs: Set[str] = set()
     _collect_vars(rule.head, vs)
     for b in rule.body:
@@ -173,14 +163,8 @@ def standardize_apart(rule: HornRule, counter: int) -> HornRule:
     )
 
 
-# ----------------------------------------------------------------------
-# FOL Knowledge Base, Forward Chaining & Backward Chaining
-# ----------------------------------------------------------------------
-
 class FOLKnowledgeBase:
-    """
-    First-Order Logic Horn-clause Knowledge Base for Operation DEAD DROP.
-    """
+    """First-Order Logic Horn-clause Knowledge Base for Operation DEAD DROP."""
 
     def __init__(self) -> None:
         self.rules: List[HornRule] = []
@@ -195,7 +179,6 @@ class FOLKnowledgeBase:
         self._init_rules()
 
     def tell_fact(self, atom: Atom, source: str = "Fact", premises: Tuple[Atom, ...] = ()) -> bool:
-        """Add a ground fact to the KB. Returns True if newly added."""
         if atom in self.all_facts:
             return False
         self.all_facts.add(atom)
@@ -212,7 +195,6 @@ class FOLKnowledgeBase:
             self.provenance[atom] = ("DomainTopology", ())
 
     def _init_static_topology(self) -> None:
-        """Pre-populate static 8x8 spatial relations and guaranteed start facts."""
         self._add_static_fact(Atom("MissionPoint", (MP,)))
         for c in ((1, 1), (1, 2), (2, 1)):
             self._add_static_fact(Atom("StartClear", (c,)))
@@ -222,7 +204,6 @@ class FOLKnowledgeBase:
             nbrs = neighbours(a)
             for b in nbrs:
                 self._add_static_fact(Atom("Adjacent", (a, b)))
-            # Degree-indexed neighbor tuples for pure-FOL mine deduction
             k = len(nbrs)
             for target in nbrs:
                 others = tuple(n for n in nbrs if n != target)
@@ -245,19 +226,9 @@ class FOLKnowledgeBase:
                     self._add_static_fact(Atom("NotDist2", (b, a)))
 
     def _init_rules(self) -> None:
-        """Declare Horn-clause rules using FOL variables."""
         self.rules = [
-            # Safety rules
-            HornRule(
-                Atom("Safe", ("x",)),
-                (Atom("MissionPoint", ("x",)),),
-                "FOL_StartMP",
-            ),
-            HornRule(
-                Atom("Safe", ("x",)),
-                (Atom("StartClear", ("x",)),),
-                "FOL_StartClear",
-            ),
+            HornRule(Atom("Safe", ("x",)), (Atom("MissionPoint", ("x",)),), "FOL_StartMP"),
+            HornRule(Atom("Safe", ("x",)), (Atom("StartClear", ("x",)),), "FOL_StartClear"),
             HornRule(
                 Atom("Safe", ("x",)),
                 (Atom("Visited", ("x",)), Atom("AliveAt", ("x",))),
@@ -268,12 +239,7 @@ class FOLKnowledgeBase:
                 (Atom("Adjacent", ("x", "y")), Atom("Visited", ("y",)), Atom("NoTremor", ("y",))),
                 "FOL_NoTremorSafe",
             ),
-            HornRule(
-                Atom("Safe", ("x",)),
-                (Atom("FileAt", ("x",)),),
-                "FOL_FileIsSafe",
-            ),
-            # File elimination rules
+            HornRule(Atom("Safe", ("x",)), (Atom("FileAt", ("x",)),), "FOL_FileIsSafe"),
             HornRule(
                 Atom("Eliminated", ("x",)),
                 (Atom("Visited", ("y",)), Atom("NoSignal", ("y",)), Atom("Within2", ("x", "y"))),
@@ -289,17 +255,8 @@ class FOLKnowledgeBase:
                 (Atom("Visited", ("y",)), Atom("WeakSignal", ("y",)), Atom("NotDist2", ("x", "y"))),
                 "FOL_WeakSignalElim",
             ),
-            HornRule(
-                Atom("Eliminated", ("x",)),
-                (Atom("Mine", ("x",)),),
-                "FOL_MineElim",
-            ),
-            HornRule(
-                Atom("Eliminated", ("x",)),
-                (Atom("NoFileHere", ("x",)),),
-                "FOL_NoFileElim",
-            ),
-            # Mine deduction rules (pure Horn clauses over degree 2/3/4 neighborhoods)
+            HornRule(Atom("Eliminated", ("x",)), (Atom("Mine", ("x",)),), "FOL_MineElim"),
+            HornRule(Atom("Eliminated", ("x",)), (Atom("NoFileHere", ("x",)),), "FOL_NoFileElim"),
             HornRule(
                 Atom("Mine", ("x",)),
                 (
@@ -333,13 +290,11 @@ class FOLKnowledgeBase:
                 ),
                 "FOL_MineElimDeg4",
             ),
-            # File uniqueness deduction (when KB narrows candidates to 1 cell)
             HornRule(
                 Atom("FileAt", ("x",)),
                 (Atom("UniqueFileCandidate", ("x",)),),
                 "FOL_UniqueFile",
             ),
-            # Safe reachability and retrievability
             HornRule(
                 Atom("ReachableSafe", ("x",)),
                 (Atom("MissionPoint", ("x",)),),
@@ -363,7 +318,6 @@ class FOLKnowledgeBase:
         ]
 
     def tell_percept(self, percept: dict, unique_file_cell: Optional[Cell] = None) -> List[Atom]:
-        """Assert percept ground predicates into the FOL KB."""
         pos: Cell = tuple(percept["pos"])
         tremor: bool = bool(percept["tremor"])
         signal: str = str(percept["signal"])
@@ -371,13 +325,11 @@ class FOLKnowledgeBase:
         alive: bool = bool(percept["agent_alive"])
 
         new_atoms: List[Atom] = []
-        # Update current agent position fact (replace previous At)
         for old_at in list(self._by_pred.get("At", ())):
             self.all_facts.discard(old_at)
             self.dynamic_facts.discard(old_at)
             self._by_pred["At"].discard(old_at)
-        at_atom = Atom("At", (pos,))
-        self.tell_fact(at_atom, "Percept")
+        self.tell_fact(Atom("At", (pos,)), "Percept")
 
         if not alive:
             m_atom = Atom("Mine", (pos,))
@@ -405,11 +357,7 @@ class FOLKnowledgeBase:
             nf = Atom("NoFileHere", (pos,))
             if self.tell_fact(nf, "Percept"):
                 new_atoms.append(nf)
-            sig_pred = {
-                "STRONG": "StrongSignal",
-                "WEAK": "WeakSignal",
-                "NONE": "NoSignal",
-            }.get(signal)
+            sig_pred = {"STRONG": "StrongSignal", "WEAK": "WeakSignal", "NONE": "NoSignal"}.get(signal)
             if sig_pred:
                 sa = Atom(sig_pred, (pos,))
                 if self.tell_fact(sa, "Percept"):
@@ -428,17 +376,12 @@ class FOLKnowledgeBase:
         propositional_mines: Iterable[Cell],
         unique_file_cell: Optional[Cell],
     ) -> None:
-        """Bridge non-Horn propositional DPLL deductions (e.g. coupled tremors) into FOL facts."""
         for c in propositional_safe:
             self.tell_fact(Atom("Safe", (c,)), "PropDPLL")
         for c in propositional_mines:
             self.tell_fact(Atom("Mine", (c,)), "PropDPLL")
         if unique_file_cell is not None:
             self.tell_fact(Atom("UniqueFileCandidate", (unique_file_cell,)), "PropSignalIntersection")
-
-    # ------------------------------------------------------------------
-    # Forward Chaining (Semi-Naive with Unification)
-    # ------------------------------------------------------------------
 
     def _match_body(
         self,
@@ -447,7 +390,6 @@ class FOLKnowledgeBase:
         subst: Dict[str, Any],
         matched_premises: List[Atom],
     ) -> List[Tuple[Dict[str, Any], Tuple[Atom, ...]]]:
-        """Recursively unify rule body atoms against indexed KB facts."""
         if idx == len(body):
             return [(subst, tuple(matched_premises))]
 
@@ -464,7 +406,6 @@ class FOLKnowledgeBase:
         return solutions
 
     def _candidate_facts(self, pattern: Atom) -> Iterable[Atom]:
-        """Fast predicate + ground first-arg filtering before unification."""
         facts = self._by_pred.get(pattern.pred, ())
         if not facts:
             return ()
@@ -474,10 +415,6 @@ class FOLKnowledgeBase:
         return list(facts)
 
     def forward_chain(self, extra_facts: Optional[Iterable[Atom]] = None) -> List[Atom]:
-        """
-        Apply Horn rules forward to a fixpoint using unification & substitution.
-        Returns newly derived ground atoms in derivation order.
-        """
         if extra_facts:
             for f in extra_facts:
                 self.tell_fact(f, "ExternalFact")
@@ -499,30 +436,16 @@ class FOLKnowledgeBase:
                         changed = True
         return newly_derived
 
-    # ------------------------------------------------------------------
-    # Backward Chaining (SLD Resolution with Cycle Detection)
-    # ------------------------------------------------------------------
-
-    def backward_chain(
-        self, goal: Atom, max_depth: int = 16
-    ) -> Tuple[bool, List[str]]:
-        """
-        Prove `goal` via top-down backward chaining with unification.
-        Returns (proven: bool, proof_tree: list[str]).
-        """
+    def backward_chain(self, goal: Atom, max_depth: int = 16) -> Tuple[bool, List[str]]:
         memo_fail: Set[Tuple[Atom, int]] = set()
 
         def bc_or(
-            g: Atom,
-            subst: Dict[str, Any],
-            depth: int,
-            visiting: Set[Atom],
+            g: Atom, subst: Dict[str, Any], depth: int, visiting: Set[Atom]
         ) -> Optional[Tuple[Dict[str, Any], List[str]]]:
             g_sub = substitute(subst, g)
             if g_sub in visiting or depth > max_depth:
                 return None
 
-            # 1. Check direct fact match
             for fact in self._candidate_facts(g_sub):
                 theta = unify(g_sub, fact, subst)
                 if theta is not None:
@@ -532,7 +455,6 @@ class FOLKnowledgeBase:
             if (g_sub, depth) in memo_fail:
                 return None
 
-            # 2. Try matching Horn rules
             new_visiting = visiting | {g_sub}
             for rule in self.rules:
                 if rule.head.pred != g_sub.pred or len(rule.head.args) != len(g_sub.args):
@@ -577,7 +499,6 @@ class FOLKnowledgeBase:
         return True, res[1]
 
     def get_derivation_chain(self, atom: Atom, max_items: int = 12) -> List[str]:
-        """Format the forward-chaining provenance tree for a derived atom."""
         lines: List[str] = []
         seen: Set[Atom] = set()
 
@@ -593,7 +514,15 @@ class FOLKnowledgeBase:
                 prem_str = ", ".join(str(p) for p in premises)
                 lines.append(f"{pad}{a} <= {prem_str} [{src}]")
                 for p in premises:
-                    if p.pred not in ("Adjacent", "Within2", "NotDist1", "NotDist2", "Neighbor2", "Neighbor3", "Neighbor4"):
+                    if p.pred not in (
+                        "Adjacent",
+                        "Within2",
+                        "NotDist1",
+                        "NotDist2",
+                        "Neighbor2",
+                        "Neighbor3",
+                        "Neighbor4",
+                    ):
                         dfs(p, indent + 1)
 
         dfs(atom, 0)
@@ -602,10 +531,6 @@ class FOLKnowledgeBase:
     def query_facts(self, pred: str) -> Set[Atom]:
         return set(self._by_pred.get(pred, ()))
 
-
-# ----------------------------------------------------------------------
-# Standalone module functions matching prompt API signatures
-# ----------------------------------------------------------------------
 
 def forward_chain(kb: FOLKnowledgeBase, facts: Optional[Iterable[Atom]] = None) -> List[Atom]:
     return kb.forward_chain(facts)
@@ -616,10 +541,7 @@ def backward_chain(kb: FOLKnowledgeBase, goal: Atom, max_depth: int = 16) -> Tup
 
 
 class ResolutionProofGenerator:
-    """
-    Formats non-trivial FOL chaining and Propositional Resolution Refutation
-    proofs cleanly for trace.log.
-    """
+    """Formats non-trivial FOL chaining and Propositional Resolution Refutation proofs."""
 
     @staticmethod
     def format_fol_proof(title: str, goal: Atom, kb: FOLKnowledgeBase) -> str:
