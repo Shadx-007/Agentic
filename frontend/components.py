@@ -1,14 +1,15 @@
 """
-Backend helpers for the Operation DEAD DROP verification frontend (`frontend/components.py`).
+Real-time Backend Engine for Operation DEAD DROP (`frontend/components.py`).
 
-Handles:
-  - Running `DeadDropAgent` step-by-step on Map A, Map B, or uploaded custom map/CSV files
-  - Validating uploaded map JSON and CSV schemas (`intel_live.csv`, `sigint_pings.csv`, `listening_posts.csv`)
-  - Formatting grid states, belief heatmaps, scored intel reports, and ML benchmark metrics
+Maintains the active dataset session (default or user-uploaded `intel_history.csv`,
+`ping_calibration.csv`, plus per-map files), keyed by SHA256 data hash so every
+upload, dataset reset, map switch, or simulation step triggers fresh ML evaluation
+and real-time belief telemetry with zero stale state.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -16,18 +17,214 @@ import os
 import random
 import shutil
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.metrics import roc_auc_score, roc_curve
 
+import agent as agent_mod
 from agent import DeadDropAgent
-from ml.classifier import DEFAULT_MODEL_PATH
-from sim import SIZE, Sim
+from ml.classifier import DEFAULT_MODEL_PATH, evaluate_and_fit_classifier
+from ml.spatial import (
+    SIZE,
+    evaluate_and_fit_regression,
+)
+from sim import Sim
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_HISTORY_PATH = os.path.join(ROOT_DIR, "data", "intel_history.csv")
+DEFAULT_CAL_PATH = os.path.join(ROOT_DIR, "data", "ping_calibration.csv")
+
+_LOCK = threading.Lock()
+
+
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class DatasetSession:
+    """Single source of truth for active training & calibration datasets."""
+
+    def __init__(self) -> None:
+        self.reset_defaults()
+
+    def reset_defaults(self) -> None:
+        self.intel_history_bytes: bytes = _read_bytes(DEFAULT_HISTORY_PATH)
+        self.ping_calibration_bytes: bytes = _read_bytes(DEFAULT_CAL_PATH)
+        self.intel_history_label: str = "data/intel_history.csv"
+        self.ping_calibration_label: str = "data/ping_calibration.csv"
+        self.is_custom_history: bool = False
+        self.is_custom_calibration: bool = False
+
+    @property
+    def data_hash(self) -> str:
+        h = hashlib.sha256()
+        h.update(self.intel_history_bytes)
+        h.update(b"|")
+        h.update(self.ping_calibration_bytes)
+        return h.hexdigest()[:12]
+
+
+SESSION = DatasetSession()
+_ML_HASH_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def set_active_datasets(
+    intel_history_bytes: Optional[bytes] = None,
+    intel_history_name: Optional[str] = None,
+    ping_calibration_bytes: Optional[bytes] = None,
+    ping_calibration_name: Optional[str] = None,
+    reset: bool = False,
+) -> Dict[str, Any]:
+    """Validate and activate uploaded `intel_history.csv` / `ping_calibration.csv` or reset."""
+    with _LOCK:
+        if reset:
+            SESSION.reset_defaults()
+        if intel_history_bytes:
+            df = pd.read_csv(io.BytesIO(intel_history_bytes))
+            req = {"row", "col", "claim", "source", "age_hrs", "corroborations", "signal", "accurate"}
+            missing = req - set(df.columns)
+            if missing:
+                raise ValueError(f"intel_history.csv missing columns: {sorted(missing)}")
+            if len(df) < 25 or df["accurate"].nunique() < 2:
+                raise ValueError("intel_history.csv needs at least 25 rows and both classes (0 and 1).")
+            SESSION.intel_history_bytes = intel_history_bytes
+            SESSION.intel_history_label = intel_history_name or "uploaded_intel_history.csv"
+            SESSION.is_custom_history = True
+
+        if ping_calibration_bytes:
+            df_cal = pd.read_csv(io.BytesIO(ping_calibration_bytes))
+            req_cal = {"distance", "foliage", "strength_dbm"}
+            missing_cal = req_cal - set(df_cal.columns)
+            if missing_cal:
+                raise ValueError(f"ping_calibration.csv missing columns: {sorted(missing_cal)}")
+            if len(df_cal) < 10:
+                raise ValueError("ping_calibration.csv needs at least 10 rows.")
+            SESSION.ping_calibration_bytes = ping_calibration_bytes
+            SESSION.ping_calibration_label = ping_calibration_name or "uploaded_ping_calibration.csv"
+            SESSION.is_custom_calibration = True
+
+    return get_ml_summary()
+
+
+def _ensure_ml_cache_for_session() -> Dict[str, Any]:
+    """Compute or retrieve hash-cached live ML evaluation & fitted bundle for current SESSION."""
+    d_hash = SESSION.data_hash
+    if d_hash in _ML_HASH_CACHE:
+        return _ML_HASH_CACHE[d_hash]
+
+    tmp_dir = tempfile.mkdtemp(prefix=f"dead_drop_ml_{d_hash}_")
+    ih_path = os.path.join(tmp_dir, "intel_history.csv")
+    pc_path = os.path.join(tmp_dir, "ping_calibration.csv")
+    with open(ih_path, "wb") as f:
+        f.write(SESSION.intel_history_bytes)
+    with open(pc_path, "wb") as f:
+        f.write(SESSION.ping_calibration_bytes)
+
+    clf_info = evaluate_and_fit_classifier(ih_path)
+    reg_info = evaluate_and_fit_regression(pc_path)
+
+    bundle = {
+        "best_clf_name": clf_info["best_clf_name"],
+        "clf_model": clf_info["clf_model"],
+        "clf_results": clf_info["clf_results"],
+        "thresh_info": clf_info["thresh_info"],
+        "slice_metrics": clf_info["slice_metrics"],
+        "best_reg_name": reg_info["best_reg_name"],
+        "reg_model": reg_info["reg_model"],
+        "reg_results": reg_info["reg_results"],
+        "reg_resid_std": reg_info["reg_resid_std"],
+    }
+    bundle_path = os.path.join(tmp_dir, "active_models.joblib")
+    joblib.dump(bundle, bundle_path)
+
+    y_true = clf_info["y_true"]
+    roc_curves: Dict[str, Dict[str, Any]] = {}
+    oof_probs_by_model: Dict[str, List[float]] = {}
+    for mname, probs in clf_info["oof_store"].items():
+        fpr, tpr, _ = roc_curve(y_true, probs)
+        # Downsample ROC points cleanly for crisp lightweight SVG rendering
+        if len(fpr) > 120:
+            idxs = np.linspace(0, len(fpr) - 1, 120, dtype=int)
+            fpr = fpr[idxs]
+            tpr = tpr[idxs]
+        roc_curves[mname] = {
+            "fpr": [round(float(x), 4) for x in fpr],
+            "tpr": [round(float(x), 4) for x in tpr],
+            "auc": round(float(roc_auc_score(y_true, probs)), 4),
+        }
+        oof_probs_by_model[mname] = [round(float(p), 4) for p in probs]
+
+    cal_df = reg_info["cal_df"]
+    reg_oof = reg_info["reg_oof"]
+
+    entry = {
+        "data_hash": d_hash,
+        "tmp_dir": tmp_dir,
+        "bundle_path": bundle_path,
+        "n_history": int(len(y_true)),
+        "n_calibration": int(len(cal_df)),
+        "intel_history_label": SESSION.intel_history_label,
+        "ping_calibration_label": SESSION.ping_calibration_label,
+        "is_custom_history": SESSION.is_custom_history,
+        "is_custom_calibration": SESSION.is_custom_calibration,
+        "best_clf_name": clf_info["best_clf_name"],
+        "clf_results": clf_info["clf_results"],
+        "thresh_info": clf_info["thresh_info"],
+        "slice_metrics": clf_info["slice_metrics"],
+        "y_true": [int(v) for v in y_true],
+        "oof_probs_by_model": oof_probs_by_model,
+        "roc_curves": roc_curves,
+        "best_reg_name": reg_info["best_reg_name"],
+        "reg_results": reg_info["reg_results"],
+        "reg_resid_std": float(reg_info["reg_resid_std"]),
+        "reg_points": {
+            "true": [round(float(v), 3) for v in cal_df["distance"].values],
+            "pred": [round(float(v), 3) for v in reg_oof],
+        },
+    }
+    _ML_HASH_CACHE[d_hash] = entry
+    return entry
+
+
+def get_ml_summary() -> Dict[str, Any]:
+    """Return full real-time ML evaluation payload for interactive charts & KPIs."""
+    with _LOCK:
+        entry = _ensure_ml_cache_for_session()
+    return {
+        k: v
+        for k, v in entry.items()
+        if k not in ("tmp_dir", "bundle_path")
+    }
+
+
+def _live_reports_snapshot(ag: DeadDropAgent) -> List[Dict[str, Any]]:
+    out = []
+    for r in ag.belief_map.reports:
+        if r.status == "CONTRADICTED":
+            badge = "DROPPED BY SENSOR"
+        elif r.accepted:
+            badge = "ACTIVE"
+        else:
+            badge = "LOW TRUST"
+        out.append(
+            {
+                "report_id": r.report_id,
+                "cell": list(r.cell),
+                "claim": r.claim,
+                "source": r.source,
+                "p_accurate": round(float(r.p_accurate), 4),
+                "accepted": bool(r.accepted),
+                "raw_status": r.status,
+                "badge": badge,
+            }
+        )
+    return out
 
 
 def _snapshot_step(
@@ -63,60 +260,87 @@ def _snapshot_step(
             for r in range(1, SIZE + 1)
             for c in range(1, SIZE + 1)
         },
+        "reports": _live_reports_snapshot(ag),
     }
 
 
 def execute_sim_with_telemetry(sim: Sim) -> Dict[str, Any]:
-    """Run DeadDropAgent on `sim` and capture full per-step telemetry for the UI."""
-    t0 = time.perf_counter()
-    percept = sim.reset()
-    ag = DeadDropAgent(sim)
+    """Run DeadDropAgent using the active dataset/model session and capture per-step telemetry."""
+    with _LOCK:
+        entry = _ensure_ml_cache_for_session()
+        sim._data_dir = entry["tmp_dir"]
+        orig_model_path = agent_mod.DEFAULT_MODEL_PATH
+        agent_mod.DEFAULT_MODEL_PATH = entry["bundle_path"]
+        try:
+            t0 = time.perf_counter()
+            percept = sim.reset()
+            ag = DeadDropAgent(sim)
 
-    init_res = ag.prop_kb.infer(mine_priors=ag.belief_map.mine_prior)
-    ag.belief_map.update_from_kb(
-        init_res.proven_safe,
-        init_res.proven_mines,
-        init_res.file_candidates,
-        init_res.mine_posteriors,
-    )
-    steps = [_snapshot_step(0, percept, "START", "INIT", sim, ag, init_res)]
-
-    while not percept["mission_over"]:
-        action = ag.step_and_decide(percept)
-        percept = sim.step(action)
-        res = ag.prop_kb.infer(mine_priors=ag.belief_map.mine_prior)
-        ag.belief_map.update_from_kb(
-            res.proven_safe,
-            res.proven_mines,
-            res.file_candidates,
-            res.mine_posteriors,
-        )
-        mode_str = "EXTRACT" if action[0] == "EXTRACT" else "MOVE"
-        steps.append(
-            _snapshot_step(
-                len(steps),
-                percept,
-                " ".join(str(x) for x in action),
-                mode_str,
-                sim,
-                ag,
-                res,
+            init_res = ag.prop_kb.infer(mine_priors=ag.belief_map.mine_prior)
+            ag.belief_map.update_from_kb(
+                init_res.proven_safe,
+                init_res.proven_mines,
+                init_res.file_candidates,
+                init_res.mine_posteriors,
             )
-        )
+            steps = [_snapshot_step(0, percept, "START", "INIT", sim, ag, init_res)]
 
-    elapsed_s = round(time.perf_counter() - t0, 3)
-    reports_out = [
-        {
-            "report_id": r.report_id,
-            "cell": list(r.cell),
-            "claim": r.claim,
-            "source": r.source,
-            "p_accurate": round(r.p_accurate, 4),
-            "accepted": r.accepted,
-            "status": r.status,
-        }
-        for r in ag.belief_map.reports
-    ]
+            while not percept["mission_over"]:
+                action = ag.step_and_decide(percept)
+                percept = sim.step(action)
+                res = ag.prop_kb.infer(mine_priors=ag.belief_map.mine_prior)
+                ag.belief_map.update_from_kb(
+                    res.proven_safe,
+                    res.proven_mines,
+                    res.file_candidates,
+                    res.mine_posteriors,
+                )
+                mode_str = "EXTRACT" if action[0] == "EXTRACT" else "MOVE"
+                steps.append(
+                    _snapshot_step(
+                        len(steps),
+                        percept,
+                        " ".join(str(x) for x in action),
+                        mode_str,
+                        sim,
+                        ag,
+                        res,
+                    )
+                )
+            elapsed_s = round(time.perf_counter() - t0, 3)
+        finally:
+            agent_mod.DEFAULT_MODEL_PATH = orig_model_path
+
+    # Extract raw spatial inputs from the active map for live Spatial Fusion rendering
+    sig_points: List[Dict[str, Any]] = []
+    pings_path = sim.map_path("sigint_pings.csv")
+    sig_info = ag.belief_map.sigint_info
+    if os.path.exists(pings_path):
+        pdf = pd.read_csv(pings_path)
+        lbls = sig_info.get("labels", [])
+        for idx, row in pdf.iterrows():
+            cl = int(lbls[idx]) if idx < len(lbls) else -1
+            sig_points.append({"x": round(float(row["x"]), 2), "y": round(float(row["y"]), 2), "cluster": cl})
+
+    lp_list: List[Dict[str, Any]] = []
+    lp_path = sim.map_path("listening_posts.csv")
+    if os.path.exists(lp_path):
+        lpdf = pd.read_csv(lp_path)
+        for idx, row in lpdf.iterrows():
+            lp_list.append(
+                {
+                    "post_id": str(row.get("post_id", f"L{idx+1}")),
+                    "row": int(row["row"]),
+                    "col": int(row["col"]),
+                    "foliage": round(float(row["foliage"]), 2),
+                    "strength_dbm": round(float(row["strength_dbm"]), 1),
+                }
+            )
+
+    trilat_grid = {
+        f"{c[0]},{c[1]}": round(float(p), 4)
+        for c, p in ag.belief_map.trilat_info["grid_probs"].items()
+    }
     top_trilat = [
         {"cell": list(c), "prob": round(float(p), 4)}
         for c, p in sorted(
@@ -125,21 +349,33 @@ def execute_sim_with_telemetry(sim: Sim) -> Dict[str, Any]:
             reverse=True,
         )[:5]
     ]
-    sig = ag.belief_map.sigint_info
+
     return {
         "summary": sim.summary(),
         "elapsed_s": elapsed_s,
+        "data_hash": entry["data_hash"],
+        "dataset_info": {
+            "n_history": entry["n_history"],
+            "n_calibration": entry["n_calibration"],
+            "intel_history_label": entry["intel_history_label"],
+            "ping_calibration_label": entry["ping_calibration_label"],
+            "best_clf_name": entry["best_clf_name"],
+            "tau_star": entry["thresh_info"]["empirical_tau"],
+        },
         "mines": [list(m) for m in sorted(sim._mines)],
         "file": list(sim._file),
         "steps": steps,
         "trace": "\n".join(ag.trace_lines),
-        "reports": reports_out,
+        "reports": steps[-1]["reports"],
         "sigint": {
-            "best_eps": sig.get("best_eps"),
-            "n_clusters": sig.get("n_clusters"),
-            "n_noise": sig.get("n_noise"),
-            "centroids": sig.get("centroids", []),
+            "best_eps": sig_info.get("best_eps"),
+            "n_clusters": sig_info.get("n_clusters"),
+            "n_noise": sig_info.get("n_noise"),
+            "centroids": sig_info.get("centroids", []),
+            "points": sig_points,
         },
+        "listening_posts": lp_list,
+        "trilat_grid": trilat_grid,
         "top_trilat": top_trilat,
     }
 
@@ -154,13 +390,7 @@ def generate_synthetic_intel_for_map(
     file_pos: List[int],
     seed: Optional[int] = None,
 ) -> Tuple[bytes, bytes, bytes]:
-    """
-    Generate realistic pre-mission intel_live.csv, sigint_pings.csv, and
-    listening_posts.csv matched to a user-built or random custom map, including
-    both accurate reports/clusters and realistic noise/decoy reports so the
-    ML classifier, DBSCAN, trilateration, and Rule 1 (Sensors Beat Intel)
-    are genuinely exercised.
-    """
+    """Generate realistic pre-mission CSVs calibrated against the active ping_calibration data."""
     rng = random.Random(seed)
     np_rng = np.random.default_rng(seed)
     mine_set = {tuple(m) for m in mines}
@@ -172,10 +402,7 @@ def generate_synthetic_intel_for_map(
         if (r, c) not in mine_set and (r, c) != (f_r, f_c) and (r, c) not in ((1, 1), (1, 2), (2, 1))
     ]
 
-    # 1. listening_posts.csv calibrated from data/ping_calibration.csv physics
-    cal_path = os.path.join(ROOT_DIR, "data", "ping_calibration.csv")
-    cal_df = pd.read_csv(cal_path)
-    # Fit strength_dbm ~ a * distance + b * foliage + c
+    cal_df = pd.read_csv(io.BytesIO(SESSION.ping_calibration_bytes))
     A = np.column_stack([cal_df["distance"].values, cal_df["foliage"].values, np.ones(len(cal_df))])
     coef, _, _, _ = np.linalg.lstsq(A, cal_df["strength_dbm"].values, rcond=None)
 
@@ -202,7 +429,6 @@ def generate_synthetic_intel_for_map(
         )
     lp_bytes = pd.DataFrame(lp_rows).to_csv(index=False).encode("utf-8")
 
-    # 2. sigint_pings.csv: main cluster near (x=f_c, y=f_r) + small decoy + noise
     sig_rows = []
     decoy_r, decoy_c = rng.choice(safe_cells) if safe_cells else (4, 4)
     for i in range(1, 43):
@@ -219,11 +445,8 @@ def generate_synthetic_intel_for_map(
         sig_rows.append({"ping_id": f"P{i:02d}", "x": round(x, 2), "y": round(y, 2)})
     sig_bytes = pd.DataFrame(sig_rows).to_csv(index=False).encode("utf-8")
 
-    # 3. intel_live.csv: 14 mixed reliable & unreliable reports
     sources = ["DRONE", "SATELLITE", "SIGINT", "INFORMANT"]
-    intel_rows = []
-    # 2 file reports (1 high quality true, 1 noisy/stale decoy)
-    intel_rows.append(
+    intel_rows = [
         {
             "report_id": "R01",
             "row": f_r,
@@ -234,7 +457,7 @@ def generate_synthetic_intel_for_map(
             "corroborations": rng.randint(3, 5),
             "signal": round(rng.uniform(0.70, 0.92), 2),
         }
-    )
+    ]
     fake_file = rng.choice(safe_cells) if safe_cells else (2, 7)
     intel_rows.append(
         {
@@ -248,7 +471,6 @@ def generate_synthetic_intel_for_map(
             "signal": round(rng.uniform(0.15, 0.40), 2),
         }
     )
-    # True mine reports + false mine/clear reports
     idx = 3
     for mr, mc in sorted(mine_set):
         intel_rows.append(
@@ -293,10 +515,7 @@ def run_uploaded_mission(
     sigint_pings_bytes: Optional[bytes] = None,
     listening_posts_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """
-    Create an isolated temporary scenario directory combining user-uploaded
-    files with fallback defaults from `base_map`, validate schemas, and run `agent`.
-    """
+    """Run mission on uploaded/custom map JSON & CSVs against active training datasets."""
     if base_map not in ("map_A", "map_B"):
         base_map = "map_A"
 
@@ -306,7 +525,6 @@ def run_uploaded_mission(
         os.makedirs(map_dir, exist_ok=True)
         map_json_path = os.path.join(tmp_dir, "custom_map.json")
 
-        # 1. Map JSON
         if map_json_bytes:
             parsed = json.loads(map_json_bytes.decode("utf-8"))
             if "mines" not in parsed or "file" not in parsed:
@@ -314,11 +532,8 @@ def run_uploaded_mission(
             with open(map_json_path, "w", encoding="utf-8") as f:
                 json.dump(parsed, f)
         else:
-            shutil.copy(
-                os.path.join(ROOT_DIR, "maps", f"{base_map}.json"), map_json_path
-            )
+            shutil.copy(os.path.join(ROOT_DIR, "maps", f"{base_map}.json"), map_json_path)
 
-        # 2. Required per-map CSVs (uploaded or fallback to base_map)
         csv_specs = [
             ("intel_live.csv", intel_live_bytes, {"row", "col", "claim", "source", "age_hrs", "corroborations", "signal"}),
             ("sigint_pings.csv", sigint_pings_bytes, {"x", "y"}),
@@ -341,220 +556,3 @@ def run_uploaded_mission(
         return execute_sim_with_telemetry(sim)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-def get_ml_summary() -> Dict[str, Any]:
-    """Load persisted ML evaluation metrics for display in the frontend."""
-    if not os.path.exists(DEFAULT_MODEL_PATH):
-        from ml.train_eval import run_training_pipeline
-
-        bundle = run_training_pipeline()
-    else:
-        bundle = joblib.load(DEFAULT_MODEL_PATH)
-
-    return {
-        "best_clf_name": bundle.get("best_clf_name"),
-        "clf_results": bundle.get("clf_results", {}),
-        "thresh_info": {
-            k: v
-            for k, v in bundle.get("thresh_info", {}).items()
-            if k not in ("sweep_taus", "sweep_costs")
-        },
-        "slice_metrics": bundle.get("slice_metrics", {}),
-        "best_reg_name": bundle.get("best_reg_name"),
-        "reg_results": bundle.get("reg_results", {}),
-        "reg_resid_std": bundle.get("reg_resid_std"),
-    }
-
-
-_DARK_PLOT_CACHE: Dict[str, bytes] = {}
-_ML_EVAL_CACHE: Dict[str, Any] = {}
-
-
-def _get_ml_eval_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    if "clf_info" not in _ML_EVAL_CACHE or "reg_info" not in _ML_EVAL_CACHE:
-        from ml.classifier import evaluate_and_fit_classifier
-        from ml.spatial import evaluate_and_fit_regression
-
-        ih_path = os.path.join(ROOT_DIR, "data", "intel_history.csv")
-        pc_path = os.path.join(ROOT_DIR, "data", "ping_calibration.csv")
-        _ML_EVAL_CACHE["clf_info"] = evaluate_and_fit_classifier(ih_path)
-        _ML_EVAL_CACHE["reg_info"] = evaluate_and_fit_regression(pc_path)
-    return _ML_EVAL_CACHE["clf_info"], _ML_EVAL_CACHE["reg_info"]
-
-
-def render_dark_ml_plot(plot_name: str) -> bytes:
-    """
-    Render clean dark-themed (#131822) Matplotlib PNG charts using the
-    tactical palette (#E5B84B, #38BDF8, #22C55E, #EF4444) without touching `ml/`.
-    """
-    if plot_name in _DARK_PLOT_CACHE:
-        return _DARK_PLOT_CACHE[plot_name]
-
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import LinearSegmentedColormap
-    from sklearn.metrics import confusion_matrix, roc_auc_score, roc_curve
-    from ml.spatial import cluster_sigint_pings, trilaterate_listening_posts
-
-    clf_info, reg_info = _get_ml_eval_cache()
-
-    BG = "#131822"
-    AX_BG = "#0B0E14"
-    BORDER = "#232B3A"
-    TXT = "#E2E8F0"
-    MUTED = "#94A3B8"
-    GOLD = "#E5B84B"
-    INFO = "#38BDF8"
-    SAFE = "#22C55E"
-    DANGER = "#EF4444"
-    PURPLE = "#A78BFA"
-
-    def style_ax(ax: Any, title: str) -> None:
-        ax.set_facecolor(AX_BG)
-        for spine in ax.spines.values():
-            spine.set_color(BORDER)
-            spine.set_linewidth(1.0)
-        ax.tick_params(colors=MUTED, labelsize=8.5)
-        ax.xaxis.label.set_color(MUTED)
-        ax.yaxis.label.set_color(MUTED)
-        ax.set_title(title, color=TXT, fontsize=10.5, fontweight="bold", pad=10)
-        ax.grid(color=BORDER, alpha=0.5, linewidth=0.7)
-
-    buf = io.BytesIO()
-
-    if plot_name == "roc":
-        y_true = clf_info["y_true"]
-        oof_store = clf_info["oof_store"]
-        best_name = clf_info["best_clf_name"]
-        palette = [GOLD, INFO, SAFE, PURPLE, DANGER]
-
-        fig, ax = plt.subplots(figsize=(6.2, 4.0), dpi=150, facecolor=BG)
-        for idx, (name, probs) in enumerate(oof_store.items()):
-            fpr, tpr, _ = roc_curve(y_true, probs)
-            auc = roc_auc_score(y_true, probs)
-            is_best = name == best_name
-            ax.plot(
-                fpr,
-                tpr,
-                color=palette[idx % len(palette)],
-                linewidth=2.5 if is_best else 1.4,
-                linestyle="-" if is_best else "--",
-                alpha=1.0 if is_best else 0.8,
-                label=f"{name} ({auc:.3f})",
-            )
-        ax.plot([0, 1], [0, 1], color="#475569", linestyle=":", linewidth=1.1)
-        ax.set_xlabel("False Positive Rate", fontsize=9)
-        ax.set_ylabel("True Positive Rate", fontsize=9)
-        style_ax(ax, "5-Fold OOF ROC Curves (intel_history.csv)")
-        leg = ax.legend(fontsize=8, loc="lower right", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
-        leg.get_frame().set_alpha(0.92)
-        fig.tight_layout()
-        fig.savefig(buf, format="png", facecolor=BG)
-        plt.close(fig)
-
-    elif plot_name == "cost_cm":
-        y_true = clf_info["y_true"]
-        best_name = clf_info["best_clf_name"]
-        best_oof = clf_info["oof_store"][best_name]
-        thresh_info = clf_info["thresh_info"]
-        tau_opt = thresh_info["empirical_tau"]
-
-        fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.8), dpi=150, facecolor=BG)
-
-        # Confusion matrix
-        ax0 = axes[0]
-        cm = confusion_matrix(y_true, (best_oof >= tau_opt).astype(int))
-        cmap = LinearSegmentedColormap.from_list("tac", ["#0B0E14", "#1E3A5F", INFO])
-        ax0.imshow(cm, cmap=cmap)
-        ax0.set_xticks([0, 1])
-        ax0.set_yticks([0, 1])
-        ax0.set_xticklabels(["Pred 0", "Pred 1"])
-        ax0.set_yticklabels(["True 0", "True 1"])
-        style_ax(ax0, f"Confusion Matrix (τ*={tau_opt:.2f})")
-        ax0.grid(False)
-        for i in range(2):
-            for j in range(2):
-                c_txt = "#0B0E14" if cm[i, j] > cm.max() * 0.65 else TXT
-                ax0.text(j, i, str(cm[i, j]), ha="center", va="center", color=c_txt, fontsize=12, fontweight="bold")
-
-        # Cost threshold sweep
-        ax1 = axes[1]
-        ax1.plot(thresh_info["sweep_taus"], thresh_info["sweep_costs"], color=INFO, linewidth=2.2, label="Expected Cost")
-        ax1.axvline(tau_opt, color=DANGER, linestyle="--", linewidth=1.6, label=f"Emp τ*={tau_opt:.2f}")
-        ax1.axvline(thresh_info["analytical_tau"], color=SAFE, linestyle=":", linewidth=1.6, label=f"Analyt τ*={thresh_info['analytical_tau']:.2f}")
-        ax1.axvline(0.5, color=GOLD, linestyle="-.", alpha=0.8, linewidth=1.2, label="Naive 0.50")
-        ax1.set_xlabel("Threshold (τ)", fontsize=9)
-        ax1.set_ylabel("Expected Cost", fontsize=9)
-        style_ax(ax1, "Asymmetric Cost Sweep")
-        leg = ax1.legend(fontsize=7.5, loc="upper right", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
-        leg.get_frame().set_alpha(0.92)
-
-        fig.tight_layout()
-        fig.savefig(buf, format="png", facecolor=BG)
-        plt.close(fig)
-
-    elif plot_name == "regression":
-        pc = reg_info["cal_df"]
-        reg_oof = reg_info["reg_oof"]
-        best_reg_name = reg_info["best_reg_name"]
-
-        fig, ax = plt.subplots(figsize=(6.2, 4.0), dpi=150, facecolor=BG)
-        ax.scatter(pc["distance"], reg_oof, alpha=0.75, s=26, color=INFO, edgecolors="#0B0E14", linewidths=0.4, label="OOF Predictions")
-        lims = [0, max(pc["distance"].max(), reg_oof.max()) + 0.5]
-        ax.plot(lims, lims, color=GOLD, linestyle="--", linewidth=1.6, label="Ideal y = x")
-        rmse = float(np.sqrt(np.mean((pc["distance"].values - reg_oof) ** 2)))
-        ax.set_xlabel("True Distance (cells)", fontsize=9)
-        ax.set_ylabel("OOF Predicted Distance", fontsize=9)
-        style_ax(ax, f"Calibration Regression: {best_reg_name} (RMSE={rmse:.3f})")
-        leg = ax.legend(fontsize=8, loc="upper left", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
-        leg.get_frame().set_alpha(0.92)
-        fig.tight_layout()
-        fig.savefig(buf, format="png", facecolor=BG)
-        plt.close(fig)
-
-    elif plot_name == "spatial":
-        fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.8), dpi=150, facecolor=BG)
-        heat_cmap = LinearSegmentedColormap.from_list("tac_heat", ["#0B0E14", "#1E293B", GOLD, DANGER])
-
-        for idx, mname in enumerate(["map_A", "map_B"]):
-            ax = axes[idx]
-            pings_path = os.path.join(ROOT_DIR, "maps", mname, "sigint_pings.csv")
-            lp_path = os.path.join(ROOT_DIR, "maps", mname, "listening_posts.csv")
-            if os.path.exists(pings_path) and os.path.exists(lp_path):
-                pings = pd.read_csv(pings_path)
-                lp = pd.read_csv(lp_path)
-                sig_res = cluster_sigint_pings(pings_path)
-                trilat = trilaterate_listening_posts(
-                    lp_path, reg_info["reg_model"], reg_info["reg_resid_std"]
-                )
-                grid_p = np.zeros((SIZE, SIZE))
-                for (r, c), v in trilat["grid_probs"].items():
-                    grid_p[r - 1, c - 1] = v
-                ax.imshow(grid_p, origin="lower", extent=[0.5, 8.5, 0.5, 8.5], cmap=heat_cmap, alpha=0.9)
-                labels = sig_res["labels"]
-                noise_mask = labels == -1
-                ax.scatter(pings.loc[noise_mask, "x"], pings.loc[noise_mask, "y"], c=MUTED, s=16, marker="x", label="Noise")
-                ax.scatter(pings.loc[~noise_mask, "x"], pings.loc[~noise_mask, "y"], c=INFO, edgecolors="#0B0E14", s=24, label="Cluster")
-                ax.scatter(lp["col"], lp["row"], c=SAFE, marker="^", s=55, edgecolors="#0B0E14", label="Posts")
-                ax.set_xlim(0.5, 8.5)
-                ax.set_ylim(0.5, 8.5)
-                ax.set_xticks(range(1, 9))
-                ax.set_yticks(range(1, 9))
-                ax.set_xlabel("Col (x)", fontsize=8.5)
-                ax.set_ylabel("Row (y)", fontsize=8.5)
-                style_ax(ax, f"{mname}: Spatial Fusion")
-                ax.grid(color=BORDER, alpha=0.35, linewidth=0.6)
-                leg = ax.legend(fontsize=7, loc="upper right", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
-                leg.get_frame().set_alpha(0.88)
-
-        fig.tight_layout()
-        fig.savefig(buf, format="png", facecolor=BG)
-        plt.close(fig)
-    else:
-        raise ValueError(f"Unknown plot name: {plot_name}")
-
-    data = buf.getvalue()
-    _DARK_PLOT_CACHE[plot_name] = data
-    return data
