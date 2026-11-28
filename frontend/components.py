@@ -9,14 +9,18 @@ Handles:
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
+import random
 import shutil
 import tempfile
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
+import numpy as np
 import pandas as pd
 
 from agent import DeadDropAgent
@@ -143,6 +147,143 @@ def execute_sim_with_telemetry(sim: Sim) -> Dict[str, Any]:
 def run_practice_map(map_name: str) -> Dict[str, Any]:
     sim = Sim.practice(map_name, kit_dir=ROOT_DIR)
     return execute_sim_with_telemetry(sim)
+
+
+def generate_synthetic_intel_for_map(
+    mines: List[List[int]],
+    file_pos: List[int],
+    seed: Optional[int] = None,
+) -> Tuple[bytes, bytes, bytes]:
+    """
+    Generate realistic pre-mission intel_live.csv, sigint_pings.csv, and
+    listening_posts.csv matched to a user-built or random custom map, including
+    both accurate reports/clusters and realistic noise/decoy reports so the
+    ML classifier, DBSCAN, trilateration, and Rule 1 (Sensors Beat Intel)
+    are genuinely exercised.
+    """
+    rng = random.Random(seed)
+    np_rng = np.random.default_rng(seed)
+    mine_set = {tuple(m) for m in mines}
+    f_r, f_c = int(file_pos[0]), int(file_pos[1])
+    safe_cells = [
+        (r, c)
+        for r in range(1, SIZE + 1)
+        for c in range(1, SIZE + 1)
+        if (r, c) not in mine_set and (r, c) != (f_r, f_c) and (r, c) not in ((1, 1), (1, 2), (2, 1))
+    ]
+
+    # 1. listening_posts.csv calibrated from data/ping_calibration.csv physics
+    cal_path = os.path.join(ROOT_DIR, "data", "ping_calibration.csv")
+    cal_df = pd.read_csv(cal_path)
+    # Fit strength_dbm ~ a * distance + b * foliage + c
+    A = np.column_stack([cal_df["distance"].values, cal_df["foliage"].values, np.ones(len(cal_df))])
+    coef, _, _, _ = np.linalg.lstsq(A, cal_df["strength_dbm"].values, rcond=None)
+
+    post_candidates = [
+        (r, c)
+        for r in range(2, SIZE)
+        for c in range(2, SIZE)
+        if (r, c) != (f_r, f_c)
+    ]
+    chosen_posts = rng.sample(post_candidates, min(5, len(post_candidates)))
+    lp_rows = []
+    for i, (pr, pc) in enumerate(chosen_posts, start=1):
+        d = math.hypot(pr - f_r, pc - f_c)
+        fol = round(rng.uniform(0.10, 0.95), 2)
+        dbm = float(coef[0] * d + coef[1] * fol + coef[2] + np_rng.normal(0.0, 2.2))
+        lp_rows.append(
+            {
+                "post_id": f"L{i}",
+                "row": pr,
+                "col": pc,
+                "foliage": fol,
+                "strength_dbm": round(dbm, 1),
+            }
+        )
+    lp_bytes = pd.DataFrame(lp_rows).to_csv(index=False).encode("utf-8")
+
+    # 2. sigint_pings.csv: main cluster near (x=f_c, y=f_r) + small decoy + noise
+    sig_rows = []
+    decoy_r, decoy_c = rng.choice(safe_cells) if safe_cells else (4, 4)
+    for i in range(1, 43):
+        u = rng.random()
+        if u < 0.68:
+            x = float(np.clip(f_c + np_rng.normal(0.0, 0.65), 0.5, 8.5))
+            y = float(np.clip(f_r + np_rng.normal(0.0, 0.65), 0.5, 8.5))
+        elif u < 0.84:
+            x = float(np.clip(decoy_c + np_rng.normal(0.0, 0.55), 0.5, 8.5))
+            y = float(np.clip(decoy_r + np_rng.normal(0.0, 0.55), 0.5, 8.5))
+        else:
+            x = round(rng.uniform(0.5, 8.5), 2)
+            y = round(rng.uniform(0.5, 8.5), 2)
+        sig_rows.append({"ping_id": f"P{i:02d}", "x": round(x, 2), "y": round(y, 2)})
+    sig_bytes = pd.DataFrame(sig_rows).to_csv(index=False).encode("utf-8")
+
+    # 3. intel_live.csv: 14 mixed reliable & unreliable reports
+    sources = ["DRONE", "SATELLITE", "SIGINT", "INFORMANT"]
+    intel_rows = []
+    # 2 file reports (1 high quality true, 1 noisy/stale decoy)
+    intel_rows.append(
+        {
+            "report_id": "R01",
+            "row": f_r,
+            "col": f_c,
+            "claim": "FILE",
+            "source": "DRONE",
+            "age_hrs": round(rng.uniform(1.5, 10.0), 1),
+            "corroborations": rng.randint(3, 5),
+            "signal": round(rng.uniform(0.70, 0.92), 2),
+        }
+    )
+    fake_file = rng.choice(safe_cells) if safe_cells else (2, 7)
+    intel_rows.append(
+        {
+            "report_id": "R02",
+            "row": fake_file[0],
+            "col": fake_file[1],
+            "claim": "FILE",
+            "source": "INFORMANT",
+            "age_hrs": round(rng.uniform(28.0, 46.0), 1),
+            "corroborations": 0,
+            "signal": round(rng.uniform(0.15, 0.40), 2),
+        }
+    )
+    # True mine reports + false mine/clear reports
+    idx = 3
+    for mr, mc in sorted(mine_set):
+        intel_rows.append(
+            {
+                "report_id": f"R{idx:02d}",
+                "row": mr,
+                "col": mc,
+                "claim": "MINE",
+                "source": rng.choice(["DRONE", "SATELLITE", "SIGINT"]),
+                "age_hrs": round(rng.uniform(1.0, 14.0), 1),
+                "corroborations": rng.randint(2, 4),
+                "signal": round(rng.uniform(0.62, 0.90), 2),
+            }
+        )
+        idx += 1
+    while idx <= 14:
+        cell = rng.choice(safe_cells) if safe_cells else (4, 4)
+        is_false_mine = rng.random() < 0.45
+        claim = "MINE" if is_false_mine else "CLEAR"
+        intel_rows.append(
+            {
+                "report_id": f"R{idx:02d}",
+                "row": cell[0],
+                "col": cell[1],
+                "claim": claim,
+                "source": rng.choice(sources),
+                "age_hrs": round(rng.uniform(12.0, 44.0) if is_false_mine else rng.uniform(2.0, 20.0), 1),
+                "corroborations": rng.randint(0, 1) if is_false_mine else rng.randint(2, 4),
+                "signal": round(rng.uniform(0.12, 0.48) if is_false_mine else rng.uniform(0.55, 0.88), 2),
+            }
+        )
+        idx += 1
+
+    intel_bytes = pd.DataFrame(intel_rows).to_csv(index=False).encode("utf-8")
+    return intel_bytes, sig_bytes, lp_bytes
 
 
 def run_uploaded_mission(

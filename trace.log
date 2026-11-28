@@ -22,13 +22,13 @@ OPERATION DEAD DROP - MISSION TRACE (map_B)
 ------------------------------------------------------------------------
 [STEP 0] PERCEPT: pos=(1, 1) tremor=False signal=NONE has_file=False actions_left=100 last=START
   TELL PropKB: 5 new literals/clauses (['~File_1_2', '~File_1_3', '~File_2_1', '~File_2_2', '~File_3_1'])
-  FOL ForwardChain derived 15 facts; key=['Safe((1,1))', 'Safe((1,2))', 'Safe((2,1))']
+  FOL ForwardChain derived 15 facts; key=['Safe((1,1))', 'Safe((2,1))', 'Safe((1,2))']
   [SENSOR BEATS INTEL] Dropped contradicted report R13: FILE at (3, 1) (src=SIGINT, P=0.340)
   ASK SafeExplore target=(2, 1) FOL_Safe=True (IG=0.00b, P_file=0.000, E[d]=6.01, bfs=1, cands=58, next=(2, 1)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 1] PERCEPT: pos=(2, 1) tremor=False signal=NONE has_file=False actions_left=99 last=OK
   TELL PropKB: 5 new literals/clauses (['~Mine_3_1', '~Mine_2_2', '~File_2_3', '~File_3_2', '~File_4_1'])
-  FOL ForwardChain derived 9 facts; key=['Safe((2,2))', 'Safe((3,1))']
+  FOL ForwardChain derived 9 facts; key=['Safe((3,1))', 'Safe((2,2))']
   ASK SafeExplore target=(3, 1) FOL_Safe=True (IG=0.00b, P_file=0.000, E[d]=5.01, bfs=1, cands=55, next=(3, 1)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 2] PERCEPT: pos=(3, 1) tremor=False signal=NONE has_file=False actions_left=98 last=OK
@@ -38,7 +38,7 @@ OPERATION DEAD DROP - MISSION TRACE (map_B)
 ------------------------------------------------------------------------
 [STEP 3] PERCEPT: pos=(4, 1) tremor=False signal=NONE has_file=False actions_left=97 last=OK
   TELL PropKB: 5 new literals/clauses (['~Mine_5_1', '~Mine_4_2', '~File_4_3', '~File_5_2', '~File_6_1'])
-  FOL ForwardChain derived 9 facts; key=['Safe((5,1))', 'Safe((4,2))']
+  FOL ForwardChain derived 9 facts; key=['Safe((4,2))', 'Safe((5,1))']
   ASK SafeExplore target=(5, 1) FOL_Safe=True (IG=0.03b, P_file=0.000, E[d]=3.02, bfs=1, cands=49, next=(5, 1)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 4] PERCEPT: pos=(5, 1) tremor=True signal=NONE has_file=False actions_left=96 last=OK
@@ -62,7 +62,7 @@ OPERATION DEAD DROP - MISSION TRACE (map_B)
 ------------------------------------------------------------------------
 [STEP 8] PERCEPT: pos=(3, 3) tremor=False signal=NONE has_file=False actions_left=92 last=OK
   TELL PropKB: 5 new literals/clauses (['~Mine_4_3', '~Mine_2_3', '~Mine_3_4', '~File_2_4', '~File_3_5'])
-  FOL ForwardChain derived 12 facts; key=['Safe((3,4))', 'Safe((2,3))', 'Safe((4,3))', 'Mine((5,2))']
+  FOL ForwardChain derived 12 facts; key=['Safe((4,3))', 'Safe((3,4))', 'Safe((2,3))', 'Mine((5,2))']
   [SENSOR BEATS INTEL] Dropped contradicted report R04: CLEAR at (5, 2) (src=INFORMANT, P=0.129)
 RESOLUTION PROOF (New Proven Mine): Mine(5, 2)=True
   | [1] ~Mine_4_1  (NoTremor_3_1)
@@ -89,7 +89,7 @@ PROOF (FOL Mine Derivation): Mine((5,2))
 ------------------------------------------------------------------------
 [STEP 9] PERCEPT: pos=(4, 3) tremor=False signal=NONE has_file=False actions_left=91 last=OK
   TELL PropKB: 5 new literals/clauses (['~Mine_5_3', '~Mine_4_4', '~File_4_5', '~File_5_4', '~File_6_3'])
-  FOL ForwardChain derived 9 facts; key=['Safe((4,4))', 'Safe((5,3))']
+  FOL ForwardChain derived 9 facts; key=['Safe((5,3))', 'Safe((4,4))']
   ASK SafeExplore target=(5, 3) FOL_Safe=True (IG=0.00b, P_file=0.000, E[d]=4.99, bfs=1, cands=39, next=(5, 3)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 10] PERCEPT: pos=(5, 3) tremor=True signal=NONE has_file=False actions_left=90 last=OK
@@ -103,7 +103,7 @@ PROOF (FOL Mine Derivation): Mine((5,2))
 ------------------------------------------------------------------------
 [STEP 12] PERCEPT: pos=(4, 4) tremor=False signal=NONE has_file=False actions_left=88 last=OK
   TELL PropKB: 3 new literals/clauses (['~Mine_5_4', '~Mine_4_5', '~File_4_6'])
-  FOL ForwardChain derived 7 facts; key=['Safe((5,4))', 'Safe((4,5))']
+  FOL ForwardChain derived 7 facts; key=['Safe((4,5))', 'Safe((5,4))']
   ASK SafeExplore target=(5, 4) FOL_Safe=True (IG=0.00b, P_file=0.000, E[d]=5.98, bfs=1, cands=35, next=(5, 4)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 13] PERCEPT: pos=(5, 4) tremor=False signal=NONE has_file=False actions_left=87 last=OK
@@ -113,7 +113,7 @@ PROOF (FOL Mine Derivation): Mine((5,2))
 ------------------------------------------------------------------------
 [STEP 14] PERCEPT: pos=(6, 4) tremor=False signal=NONE has_file=False actions_left=86 last=OK
   TELL PropKB: 6 new literals/clauses (['~Mine_7_4', '~Mine_6_5', '~Mine_6_3', '~File_6_6', '~File_7_5', '~File_8_4'])
-  FOL ForwardChain derived 12 facts; key=['Safe((6,3))', 'Safe((6,5))', 'Safe((7,4))']
+  FOL ForwardChain derived 12 facts; key=['Safe((7,4))', 'Safe((6,3))', 'Safe((6,5))']
   ASK SafeExplore target=(7, 4) FOL_Safe=True (IG=0.02b, P_file=0.000, E[d]=4.00, bfs=1, cands=29, next=(7, 4)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 15] PERCEPT: pos=(7, 4) tremor=True signal=NONE has_file=False actions_left=85 last=OK
@@ -127,7 +127,7 @@ PROOF (FOL Mine Derivation): Mine((5,2))
 ------------------------------------------------------------------------
 [STEP 17] PERCEPT: pos=(6, 3) tremor=False signal=NONE has_file=False actions_left=83 last=OK
   TELL PropKB: 2 new literals/clauses (['~Mine_7_3', '~Mine_6_2'])
-  FOL ForwardChain derived 6 facts; key=['Safe((7,3))', 'Safe((6,2))']
+  FOL ForwardChain derived 6 facts; key=['Safe((6,2))', 'Safe((7,3))']
   ASK SafeExplore target=(7, 3) FOL_Safe=True (IG=0.06b, P_file=0.000, E[d]=3.00, bfs=1, cands=25, next=(7, 3)) -> ACTION: ('MOVE', 'N')
 ------------------------------------------------------------------------
 [STEP 18] PERCEPT: pos=(7, 3) tremor=False signal=NONE has_file=False actions_left=82 last=OK
