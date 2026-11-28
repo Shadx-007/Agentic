@@ -172,6 +172,7 @@ class FOLKnowledgeBase:
         self.dynamic_facts: Set[Atom] = set()
         self.all_facts: Set[Atom] = set()
         self._by_pred: Dict[str, Set[Atom]] = defaultdict(set)
+        self._by_pred_arg: Dict[Tuple[str, int, Any], Set[Atom]] = defaultdict(set)
         self.provenance: Dict[Atom, Tuple[str, Tuple[Atom, ...]]] = {}
         self._std_counter: int = 0
 
@@ -184,6 +185,8 @@ class FOLKnowledgeBase:
         self.all_facts.add(atom)
         self.dynamic_facts.add(atom)
         self._by_pred[atom.pred].add(atom)
+        for idx, arg in enumerate(atom.args):
+            self._by_pred_arg[(atom.pred, idx, arg)].add(atom)
         self.provenance[atom] = (source, premises)
         return True
 
@@ -192,6 +195,8 @@ class FOLKnowledgeBase:
             self.all_facts.add(atom)
             self.static_facts.add(atom)
             self._by_pred[atom.pred].add(atom)
+            for idx, arg in enumerate(atom.args):
+                self._by_pred_arg[(atom.pred, idx, arg)].add(atom)
             self.provenance[atom] = ("DomainTopology", ())
 
     def _init_static_topology(self) -> None:
@@ -236,23 +241,23 @@ class FOLKnowledgeBase:
             ),
             HornRule(
                 Atom("Safe", ("x",)),
-                (Atom("Adjacent", ("x", "y")), Atom("Visited", ("y",)), Atom("NoTremor", ("y",))),
+                (Atom("NoTremor", ("y",)), Atom("Visited", ("y",)), Atom("Adjacent", ("y", "x"))),
                 "FOL_NoTremorSafe",
             ),
             HornRule(Atom("Safe", ("x",)), (Atom("FileAt", ("x",)),), "FOL_FileIsSafe"),
             HornRule(
                 Atom("Eliminated", ("x",)),
-                (Atom("Visited", ("y",)), Atom("NoSignal", ("y",)), Atom("Within2", ("x", "y"))),
+                (Atom("NoSignal", ("y",)), Atom("Visited", ("y",)), Atom("Within2", ("x", "y"))),
                 "FOL_NoSignalElim",
             ),
             HornRule(
                 Atom("Eliminated", ("x",)),
-                (Atom("Visited", ("y",)), Atom("StrongSignal", ("y",)), Atom("NotDist1", ("x", "y"))),
+                (Atom("StrongSignal", ("y",)), Atom("Visited", ("y",)), Atom("NotDist1", ("x", "y"))),
                 "FOL_StrongSignalElim",
             ),
             HornRule(
                 Atom("Eliminated", ("x",)),
-                (Atom("Visited", ("y",)), Atom("WeakSignal", ("y",)), Atom("NotDist2", ("x", "y"))),
+                (Atom("WeakSignal", ("y",)), Atom("Visited", ("y",)), Atom("NotDist2", ("x", "y"))),
                 "FOL_WeakSignalElim",
             ),
             HornRule(Atom("Eliminated", ("x",)), (Atom("Mine", ("x",)),), "FOL_MineElim"),
@@ -260,8 +265,8 @@ class FOLKnowledgeBase:
             HornRule(
                 Atom("Mine", ("x",)),
                 (
-                    Atom("Visited", ("y",)),
                     Atom("Tremor", ("y",)),
+                    Atom("Visited", ("y",)),
                     Atom("Neighbor2", ("y", "x", "a")),
                     Atom("Safe", ("a",)),
                 ),
@@ -270,8 +275,8 @@ class FOLKnowledgeBase:
             HornRule(
                 Atom("Mine", ("x",)),
                 (
-                    Atom("Visited", ("y",)),
                     Atom("Tremor", ("y",)),
+                    Atom("Visited", ("y",)),
                     Atom("Neighbor3", ("y", "x", "a", "b")),
                     Atom("Safe", ("a",)),
                     Atom("Safe", ("b",)),
@@ -281,8 +286,8 @@ class FOLKnowledgeBase:
             HornRule(
                 Atom("Mine", ("x",)),
                 (
-                    Atom("Visited", ("y",)),
                     Atom("Tremor", ("y",)),
+                    Atom("Visited", ("y",)),
                     Atom("Neighbor4", ("y", "x", "a", "b", "c")),
                     Atom("Safe", ("a",)),
                     Atom("Safe", ("b",)),
@@ -329,6 +334,8 @@ class FOLKnowledgeBase:
             self.all_facts.discard(old_at)
             self.dynamic_facts.discard(old_at)
             self._by_pred["At"].discard(old_at)
+            for idx, arg in enumerate(old_at.args):
+                self._by_pred_arg[("At", idx, arg)].discard(old_at)
         self.tell_fact(Atom("At", (pos,)), "Percept")
 
         if not alive:
@@ -409,10 +416,22 @@ class FOLKnowledgeBase:
         facts = self._by_pred.get(pattern.pred, ())
         if not facts:
             return ()
-        if pattern.args and not is_variable(pattern.args[0]):
-            a0 = pattern.args[0]
-            return [f for f in facts if len(f.args) > 0 and f.args[0] == a0]
-        return list(facts)
+        bound_sets: List[Set[Atom]] = []
+        for idx, arg in enumerate(pattern.args):
+            if not is_variable(arg):
+                s = self._by_pred_arg.get((pattern.pred, idx, arg))
+                if not s:
+                    return ()
+                bound_sets.append(s)
+        if not bound_sets:
+            return list(facts)
+        if len(bound_sets) == 1:
+            return list(bound_sets[0])
+        bound_sets.sort(key=len)
+        res = bound_sets[0]
+        for s in bound_sets[1:]:
+            res = res & s
+        return list(res)
 
     def forward_chain(self, extra_facts: Optional[Iterable[Atom]] = None) -> List[Atom]:
         if extra_facts:
@@ -431,6 +450,8 @@ class FOLKnowledgeBase:
                         self.all_facts.add(inferred)
                         self.dynamic_facts.add(inferred)
                         self._by_pred[inferred.pred].add(inferred)
+                        for idx, arg in enumerate(inferred.args):
+                            self._by_pred_arg[(inferred.pred, idx, arg)].add(inferred)
                         self.provenance[inferred] = (rule.name, premises)
                         newly_derived.append(inferred)
                         changed = True

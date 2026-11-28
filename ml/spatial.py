@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import clone
 from sklearn.cluster import DBSCAN
+from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.metrics import silhouette_score
 from sklearn.mixture import GaussianMixture
@@ -43,6 +44,9 @@ def evaluate_and_fit_regression(ping_cal_path: str) -> Dict[str, Any]:
                 ("scaler", StandardScaler()),
                 ("ridge", Ridge(alpha=1.0)),
             ]
+        ),
+        "GradientBoostingReg": GradientBoostingRegressor(
+            n_estimators=80, learning_rate=0.06, max_depth=3, random_state=42
         ),
     }
 
@@ -178,17 +182,20 @@ def trilaterate_listening_posts(
 
     X_lp = lp[["strength_dbm", "foliage"]]
     d_hats = np.maximum(0.2, reg_model.predict(X_lp))
-    sigma = max(0.35, float(resid_std))
+    base_sigma = max(0.35, float(resid_std))
 
     rows = lp["row"].values.astype(float)
     cols = lp["col"].values.astype(float)
+    foliages = np.clip(lp["foliage"].values.astype(float), 0.0, 1.0)
+    # Foliage-weighted heteroscedastic noise: clear line-of-sight posts get tighter precision
+    sigmas = base_sigma * (0.75 + 0.65 * foliages)
 
     log_liks: Dict[Cell, float] = {}
     max_ll = -float("inf")
     for cell in ALL_CELLS:
         r, c = cell
         dists = np.hypot(r - rows, c - cols)
-        ll = -float(np.sum(((dists - d_hats) ** 2) / (2.0 * sigma ** 2)))
+        ll = -float(np.sum(((dists - d_hats) ** 2) / (2.0 * sigmas ** 2)))
         log_liks[cell] = ll
         if ll > max_ll:
             max_ll = ll

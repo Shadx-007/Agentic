@@ -45,7 +45,15 @@ class PropositionalKB:
     and resolution refutation prover.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        min_mines: int = MIN_MINES,
+        max_mines: int = MAX_MINES,
+        auto_relax: bool = True,
+    ) -> None:
+        self.min_mines = int(min_mines)
+        self.max_mines = int(max_mines)
+        self.auto_relax = bool(auto_relax)
         self._sym_to_id: Dict[str, int] = {}
         self._id_to_sym: Dict[int, str] = {}
         self._mine_var: Dict[Cell, int] = {}
@@ -285,13 +293,17 @@ class PropositionalKB:
 
             known_m = sum(1 for v in mine_assign.values() if v is True)
             unk_cells = [c for c in ALL_CELLS if c not in mine_assign]
-            if known_m > MAX_MINES or known_m + len(unk_cells) < MIN_MINES:
-                contradiction = True
-            elif known_m == MAX_MINES and unk_cells:
+            if known_m > self.max_mines or known_m + len(unk_cells) < self.min_mines:
+                if self.auto_relax:
+                    self.min_mines = 0
+                    self.max_mines = len(ALL_CELLS)
+                else:
+                    contradiction = True
+            elif known_m == self.max_mines and unk_cells:
                 for c in unk_cells:
                     mine_assign[c] = False
                 changed = True
-            elif known_m + len(unk_cells) == MIN_MINES and unk_cells:
+            elif known_m + len(unk_cells) == self.min_mines and unk_cells:
                 for c in unk_cells:
                     mine_assign[c] = True
                 changed = True
@@ -366,17 +378,23 @@ class PropositionalKB:
         unknown_all = [c for c in ALL_CELLS if c not in mine_assign]
         unconstrained_cells = [c for c in unknown_all if c not in frontier_vars]
 
+        unbounded_mode = self.min_mines == 0 and self.max_mines >= len(ALL_CELLS)
+        est_rem = (
+            max(1.0, sum(mine_priors.get(c, 0.08) for c in unknown_all))
+            if (unbounded_mode and mine_priors)
+            else max(1.0, 4.0 - known_mines_count)
+        )
         default_prior = max(
             0.01,
-            min(0.5, (4.0 - known_mines_count) / max(1, len(unknown_all))),
+            min(0.5, est_rem / max(1, len(unknown_all))),
         )
         priors: Dict[Cell, float] = {}
         for c in unknown_all:
             p = mine_priors.get(c, default_prior) if mine_priors else default_prior
             priors[c] = min(0.95, max(0.01, float(p)))
 
-        max_rem_mines = MAX_MINES - known_mines_count
-        min_rem_mines = max(0, MIN_MINES - known_mines_count)
+        max_rem_mines = max(0, self.max_mines - known_mines_count)
+        min_rem_mines = max(0, self.min_mines - known_mines_count)
 
         comp_models: List[List[Tuple[Tuple[int, ...], int, float]]] = []
         comp_var_lists: List[List[Cell]] = []
@@ -467,7 +485,11 @@ class PropositionalKB:
         for kw in comp_k_weights:
             all_comp_dp = self._convolve_k_dp(all_comp_dp, kw, max_rem_mines)
 
-        if unconstrained_cells:
+        if unbounded_mode:
+            # Independent unconstrained cells when total mine count has no upper/lower bound
+            for c in unconstrained_cells:
+                posteriors[c] = priors[c]
+        elif unconstrained_cells:
             for c in unconstrained_cells:
                 p_c = priors[c]
                 dp_without_c = self._unconstrained_mine_dp(

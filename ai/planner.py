@@ -233,6 +233,17 @@ class MissionPlanner:
                 frontier_candidates.append((nb, s_cell))
 
         if not frontier_candidates:
+            # All reachable safe cells are visited and every boundary cell is a proven mine
+            # (e.g. file walled off by mines). Head cleanly toward MP instead of oscillating.
+            if pos != MP:
+                path_home = bfs_path(pos, {MP}, visited | proven_safe)
+                if path_home and len(path_home) >= 2:
+                    return PlanStep(
+                        move_action(pos, path_home[1]),
+                        "CALCULATED_RISK",
+                        MP,
+                        f"File unreachable (surrounded by proven mines); returning toward MP via {path_home[1]}",
+                    )
             for nb in neighbours(pos):
                 if nb not in proven_mines:
                     frontier_candidates.append((nb, pos))

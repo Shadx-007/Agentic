@@ -13,7 +13,7 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier, VotingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
@@ -62,8 +62,15 @@ class IntelFeatureEngineer(BaseEstimator, TransformerMixin):
         df["corrob_per_age"] = corrob / (age + 1.0)
         df["is_stale"] = (age > 24.0).astype(float)
         df["log_age"] = np.log1p(np.maximum(age, 0.0))
+        df["exp_age_decay"] = np.exp(-np.maximum(age, 0.0) / 20.0)
         df["dist_from_mp"] = np.abs(row - MP[0]) + np.abs(col - MP[1])
         df["is_corroborated"] = (corrob >= 2).astype(float)
+        df["is_high_corrob"] = (corrob >= 3).astype(float)
+        df["signal_sq"] = sig ** 2
+        df["trust_composite"] = (
+            0.45 * sig + 0.35 * np.clip(corrob / 4.0, 0.0, 1.0) + 0.20 * df["exp_age_decay"]
+        )
+        df["source_claim"] = df["source"].astype(str) + "_" + df["claim"].astype(str)
         return df
 
 
@@ -78,10 +85,14 @@ NUMERIC_COLS = [
     "corrob_per_age",
     "is_stale",
     "log_age",
+    "exp_age_decay",
     "dist_from_mp",
     "is_corroborated",
+    "is_high_corrob",
+    "signal_sq",
+    "trust_composite",
 ]
-CATEGORICAL_COLS = ["source", "claim"]
+CATEGORICAL_COLS = ["source", "claim", "source_claim"]
 
 
 def _build_preprocessor() -> ColumnTransformer:
@@ -158,38 +169,36 @@ def evaluate_and_fit_classifier(intel_history_path: str) -> Dict[str, Any]:
 
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 
+    lr_pipe = _make_clf_pipeline(LogisticRegression(C=0.5, max_iter=1000, random_state=42))
+    gbdt_base = _make_clf_pipeline(
+        GradientBoostingClassifier(
+            n_estimators=100, learning_rate=0.04, max_depth=2, subsample=0.8, random_state=42
+        )
+    )
+    cal_gbdt = CalibratedClassifierCV(estimator=gbdt_base, method="sigmoid", cv=5)
+    mlp_pipe = _make_clf_pipeline(
+        MLPClassifier(
+            hidden_layer_sizes=(32, 16),
+            alpha=2.0,
+            max_iter=800,
+            random_state=42,
+        )
+    )
+
     candidates = {
-        "LogisticRegression": _make_clf_pipeline(
-            LogisticRegression(C=1.0, max_iter=1000, random_state=42)
-        ),
+        "LogisticRegression": lr_pipe,
         "RandomForest": _make_clf_pipeline(
             RandomForestClassifier(
                 n_estimators=250, max_depth=6, min_samples_leaf=5, random_state=42
             )
         ),
-        "GradientBoosting": _make_clf_pipeline(
-            GradientBoostingClassifier(
-                n_estimators=120, learning_rate=0.05, max_depth=3, random_state=42
-            )
-        ),
-        "Calibrated_GBDT": CalibratedClassifierCV(
-            estimator=_make_clf_pipeline(
-                GradientBoostingClassifier(
-                    n_estimators=120, learning_rate=0.05, max_depth=3, random_state=42
-                )
-            ),
-            method="sigmoid",
-            cv=5,
-        ),
-        "MLPClassifier": _make_clf_pipeline(
-            MLPClassifier(
-                hidden_layer_sizes=(64, 32),
-                alpha=0.5,
-                max_iter=800,
-                early_stopping=True,
-                n_iter_no_change=20,
-                random_state=42,
-            )
+        "GradientBoosting": clone(gbdt_base),
+        "Calibrated_GBDT": cal_gbdt,
+        "MLPClassifier": mlp_pipe,
+        "SmartEnsemble": VotingClassifier(
+            estimators=[("lr", clone(lr_pipe)), ("gbdt", clone(cal_gbdt)), ("mlp", clone(mlp_pipe))],
+            voting="soft",
+            weights=[2, 2, 1],
         ),
     }
 

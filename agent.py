@@ -30,9 +30,13 @@ class DeadDropAgent:
 
     def __init__(self, sim, trace_lines: Optional[List[str]] = None) -> None:
         self.sim = sim
-        self.prop_kb = PropositionalKB()
+        if getattr(sim, "unrestricted_mines", False):
+            self.prop_kb = PropositionalKB(min_mines=0, max_mines=64, auto_relax=True)
+        else:
+            self.prop_kb = PropositionalKB()
         self.fol_kb = FOLKnowledgeBase()
         self.trace_lines: List[str] = trace_lines if trace_lines is not None else []
+        self.last_prop_res = None
 
         self.belief_map = BayesianBeliefMap(
             intel_history_path=sim.data_path("intel_history.csv"),
@@ -96,6 +100,7 @@ class DeadDropAgent:
         # 1. TELL Level 1 Propositional KB & run DPLL/UnitProp/Bounds inference
         prop_added = self.prop_kb.tell_percept(percept)
         prop_res = self.prop_kb.infer(mine_priors=self.belief_map.mine_prior)
+        self.last_prop_res = prop_res
 
         # 2. TELL Level 2 FOL KB & run pure-FOL forward chaining first
         self.fol_kb.tell_percept(percept, unique_file_cell=prop_res.proven_file)

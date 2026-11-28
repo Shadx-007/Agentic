@@ -111,12 +111,30 @@ class BayesianBeliefMap:
         return float(self.thresh_info["empirical_tau"])
 
     def _compute_priors(self) -> None:
-        base_mine_p = 4.0 / 61.0
+        mine_rep_count = sum(
+            1 for r in self.reports if r.status != "CONTRADICTED" and r.claim == "MINE" and r.accepted
+        )
+        base_mine_p = max(4.0 / 61.0, min(0.35, max(4.0, float(mine_rep_count)) / 61.0))
         base_logit = math.log(base_mine_p / (1.0 - base_mine_p))
 
         mine_logits: Dict[Cell, float] = {c: base_logit for c in ALL_CELLS}
         for c in ((1, 1), (1, 2), (2, 1)):
             mine_logits[c] = -30.0
+
+        # Entropy-adaptive spatial fusion: weight sharper localization sensors higher
+        def _norm_entropy(probs_dict: Dict[Cell, float]) -> float:
+            h = 0.0
+            for c in ALL_CELLS:
+                p = max(1e-12, float(probs_dict.get(c, 0.0)))
+                h -= p * math.log(p)
+            return h / math.log(len(ALL_CELLS))
+
+        h_tri = _norm_entropy(self.trilat_info["grid_probs"])
+        h_sig = _norm_entropy(self.sigint_info["grid_probs"])
+        prec_tri = 1.0 / max(0.08, h_tri ** 2)
+        prec_sig = 1.0 / max(0.08, h_sig ** 2)
+        w_tri = prec_tri / (prec_tri + prec_sig)
+        w_sig = prec_sig / (prec_tri + prec_sig)
 
         file_scores: Dict[Cell, float] = {}
         for c in ALL_CELLS:
@@ -125,7 +143,7 @@ class BayesianBeliefMap:
                 continue
             p_trilat = self.trilat_info["grid_probs"].get(c, 1.0 / 63.0)
             p_sig = self.sigint_info["grid_probs"].get(c, 1.0 / 63.0)
-            file_scores[c] = (0.70 * p_trilat + 0.30 * p_sig) + 1e-5
+            file_scores[c] = (w_tri * p_trilat + w_sig * p_sig) + 1e-5
 
         for rep in self.reports:
             if rep.status == "CONTRADICTED":

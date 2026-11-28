@@ -288,13 +288,7 @@ def execute_sim_with_telemetry(sim: Sim) -> Dict[str, Any]:
             while not percept["mission_over"]:
                 action = ag.step_and_decide(percept)
                 percept = sim.step(action)
-                res = ag.prop_kb.infer(mine_priors=ag.belief_map.mine_prior)
-                ag.belief_map.update_from_kb(
-                    res.proven_safe,
-                    res.proven_mines,
-                    res.file_candidates,
-                    res.mine_posteriors,
-                )
+                res = ag.last_prop_res or ag.prop_kb.infer(mine_priors=ag.belief_map.mine_prior)
                 mode_str = "EXTRACT" if action[0] == "EXTRACT" else "MOVE"
                 steps.append(
                     _snapshot_step(
@@ -472,7 +466,7 @@ def generate_synthetic_intel_for_map(
         }
     )
     idx = 3
-    for mr, mc in sorted(mine_set):
+    for mr, mc in rng.sample(sorted(mine_set), min(len(mine_set), 10)):
         intel_rows.append(
             {
                 "report_id": f"R{idx:02d}",
@@ -486,8 +480,9 @@ def generate_synthetic_intel_for_map(
             }
         )
         idx += 1
-    while idx <= 14:
-        cell = rng.choice(safe_cells) if safe_cells else (4, 4)
+    max_reports = max(14, idx + 2)
+    while idx <= max_reports and safe_cells:
+        cell = rng.choice(safe_cells)
         is_false_mine = rng.random() < 0.45
         claim = "MINE" if is_false_mine else "CLEAR"
         intel_rows.append(
@@ -514,6 +509,7 @@ def run_uploaded_mission(
     intel_live_bytes: Optional[bytes] = None,
     sigint_pings_bytes: Optional[bytes] = None,
     listening_posts_bytes: Optional[bytes] = None,
+    unrestricted_mines: bool = True,
 ) -> Dict[str, Any]:
     """Run mission on uploaded/custom map JSON & CSVs against active training datasets."""
     if base_map not in ("map_A", "map_B"):
@@ -553,6 +549,7 @@ def run_uploaded_mission(
 
         sim = Sim(map_json_path, map_dir, os.path.join(ROOT_DIR, "data"))
         sim.name = "custom_upload"
+        sim.unrestricted_mines = unrestricted_mines
         return execute_sim_with_telemetry(sim)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

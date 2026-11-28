@@ -780,13 +780,31 @@ function switchTab(tab) {
 }
 
 /* ═══════════ MISSION RUNNERS ═══════════ */
+function setLoadingStatus(busy, label = 'RUNNING...') {
+  const outPill = $('hdrOutcome');
+  if (busy) {
+    outPill.className = 'pill gold';
+    outPill.innerHTML = `⏳ <b>${label}</b>`;
+  }
+  const rb = $('btnRunBuilder');
+  if (rb) rb.textContent = busy ? '⏳ Running...' : '▶ Run in Mission Control';
+}
+
 async function runPractice(name) {
   LAST_SOURCE = { type: 'practice', arg: name };
   $('btnMapA').classList.toggle('active', name === 'map_A');
   $('btnMapB').classList.toggle('active', name === 'map_B');
   $('btnRandom').classList.remove('active');
-  const res = await fetch('/api/run/' + name);
-  applyMissionData(await res.json(), 'practice (' + name + ')');
+  setLoadingStatus(true, `Running ${name}`);
+  try {
+    const res = await fetch('/api/run/' + name);
+    const json = await res.json();
+    if (!res.ok || json.error) throw new Error(json.error || 'Run failed');
+    applyMissionData(json, 'practice (' + name + ')');
+  } catch (e) {
+    $('hdrOutcome').className = 'pill danger';
+    $('hdrOutcome').innerHTML = `ERROR <b>${e.message}</b>`;
+  }
 }
 
 async function runRandom() {
@@ -794,8 +812,16 @@ async function runRandom() {
   $('btnMapA').classList.remove('active');
   $('btnMapB').classList.remove('active');
   $('btnRandom').classList.add('active');
-  const res = await fetch('/api/random');
-  applyMissionData(await res.json(), 'synthetic matched');
+  setLoadingStatus(true, 'Running random');
+  try {
+    const res = await fetch('/api/random');
+    const json = await res.json();
+    if (!res.ok || json.error) throw new Error(json.error || 'Random run failed');
+    applyMissionData(json, 'synthetic matched');
+  } catch (e) {
+    $('hdrOutcome').className = 'pill danger';
+    $('hdrOutcome').innerHTML = `ERROR <b>${e.message}</b>`;
+  }
 }
 
 function applyMissionData(data, datasetLabel) {
@@ -1380,7 +1406,7 @@ async function resetTrainingDatasets() {
 async function rerunCurrentMapAfterDatasetChange() {
   if (LAST_SOURCE.type === 'practice') await runPractice(LAST_SOURCE.arg);
   else if (LAST_SOURCE.type === 'random') await runRandom();
-  else if (LAST_SOURCE.type === 'manual' && BUILD_MINES.size >= 3 && BUILD_FILE) await runManualMap(false);
+  else if (LAST_SOURCE.type === 'manual' && BUILD_FILE) await runManualMap(false);
 }
 
 /* ═══════════ MANUAL BUILDER & SAVED MAPS ═══════════ */
@@ -1411,7 +1437,7 @@ function onBuilderClick(k) {
   if (BLOCKED.has(k) && TOOL === 'mine') return;
   if (TOOL === 'mine') {
     if (BUILD_MINES.has(k)) BUILD_MINES.delete(k);
-    else { if (BUILD_FILE === k) BUILD_FILE = null; if (BUILD_MINES.size >= 5) return; BUILD_MINES.add(k); }
+    else { if (BUILD_FILE === k) BUILD_FILE = null; BUILD_MINES.add(k); }
   } else if (TOOL === 'file') {
     if (BUILD_FILE === k) BUILD_FILE = null;
     else { if (BUILD_MINES.has(k)) BUILD_MINES.delete(k); BUILD_FILE = k; }
@@ -1420,6 +1446,13 @@ function onBuilderClick(k) {
     if (BUILD_FILE === k) BUILD_FILE = null;
   }
   refreshBuilder();
+}
+function isFileWalledOff() {
+  if (!BUILD_FILE) return false;
+  const [fr, fc] = BUILD_FILE.split(',').map(Number);
+  const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+  const validNbrs = dirs.map(([dr,dc]) => [fr+dr, fc+dc]).filter(([r,c]) => r>=1 && r<=8 && c>=1 && c<=8);
+  return validNbrs.length > 0 && validNbrs.every(([r,c]) => BUILD_MINES.has(r+','+c));
 }
 function refreshBuilder() {
   const board = $('bldBoard');
@@ -1433,12 +1466,13 @@ function refreshBuilder() {
     div.innerHTML = txt;
     div.title = `(${k})`;
   }
-  const n = BUILD_MINES.size, minesOk = n >= 3 && n <= 5, fileOk = BUILD_FILE !== null;
+  const n = BUILD_MINES.size, fileOk = BUILD_FILE !== null, walled = isFileWalledOff();
   $('bldStatusPills').innerHTML = `
-    <span class="pill ${minesOk ? 'safe' : 'danger'}">Mines <b>${n}/3-5</b></span>
+    <span class="pill safe">Mines <b>${n} (no limit)</b></span>
     <span class="pill ${fileOk ? 'gold' : 'danger'}">File <b>${fileOk ? '(' + BUILD_FILE + ')' : 'unset'}</b></span>
+    ${walled ? '<span class="pill danger">⚠ File walled off by mines</span>' : ''}
   `;
-  $('btnRunBuilder').disabled = !(minesOk && fileOk);
+  $('btnRunBuilder').disabled = !fileOk;
 }
 function clearBuilder() { BUILD_MINES.clear(); BUILD_FILE = null; if ($('bldBoard').children.length) refreshBuilder(); }
 function randomizeBuilder(doRefresh = true) {
@@ -1446,31 +1480,39 @@ function randomizeBuilder(doRefresh = true) {
   const cells = [];
   for (let r = 1; r <= 8; r++) for (let c = 1; c <= 8; c++) if (!BLOCKED.has(r + ',' + c)) cells.push(r + ',' + c);
   for (let i = cells.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [cells[i], cells[j]] = [cells[j], cells[i]]; }
-  const nm = 3 + Math.floor(Math.random() * 3);
+  const nm = 3 + Math.floor(Math.random() * 5);
   for (let i = 0; i < nm; i++) BUILD_MINES.add(cells[i]);
   BUILD_FILE = cells[nm];
   if (doRefresh && $('bldBoard').children.length) refreshBuilder();
 }
 async function runManualMap(switchToMission = true) {
   $('builderErr').textContent = '';
+  if (!BUILD_FILE) { $('builderErr').textContent = 'Place the 📄 File before running.'; return; }
   const mines = [...BUILD_MINES].map(k => k.split(',').map(Number));
-  const file = BUILD_FILE ? BUILD_FILE.split(',').map(Number) : null;
+  const file = BUILD_FILE.split(',').map(Number);
   const intel_mode = $('intelModeSelect').value;
   LAST_SOURCE = { type: 'manual' };
-  const res = await fetch('/api/manual_run', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mines, file, intel_mode }),
-  });
-  const json = await res.json();
-  if (!res.ok || json.error) { $('builderErr').textContent = json.error || 'Run failed'; return; }
-  $('btnMapA').classList.remove('active'); $('btnMapB').classList.remove('active'); $('btnRandom').classList.remove('active');
-  applyMissionData(json, intel_mode === 'matched' ? 'synthetic matched' : 'map_A fallback');
-  if (switchToMission) switchTab('mission');
+  setLoadingStatus(true, 'Running custom map');
+  try {
+    const res = await fetch('/api/manual_run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mines, file, intel_mode }),
+    });
+    const json = await res.json();
+    if (!res.ok || json.error) { $('builderErr').textContent = json.error || 'Run failed'; setLoadingStatus(false); return; }
+    $('btnMapA').classList.remove('active'); $('btnMapB').classList.remove('active'); $('btnRandom').classList.remove('active');
+    applyMissionData(json, intel_mode === 'matched' ? 'synthetic matched' : 'map_A fallback');
+    setLoadingStatus(false);
+    if (switchToMission) switchTab('mission');
+  } catch (e) {
+    $('builderErr').textContent = 'Error: ' + e.message;
+    setLoadingStatus(false);
+  }
 }
 
 function openSaveModal() {
-  if (BUILD_MINES.size < 3 || BUILD_MINES.size > 5 || !BUILD_FILE) { $('builderErr').textContent = 'Place 3–5 mines and 1 file before saving.'; return; }
+  if (!BUILD_FILE) { $('builderErr').textContent = 'Place the 📄 File before saving.'; return; }
   $('builderErr').textContent = ''; $('saveModalErr').textContent = ''; $('saveModal').classList.remove('hidden'); $('saveMapName').focus();
 }
 function closeSaveModal() { $('saveModal').classList.add('hidden'); }
@@ -1513,9 +1555,16 @@ async function refreshMapLibrary() {
 function loadSaved(idx) {
   const m = SAVED_MAPS[idx]; if (!m) return;
   BUILD_MINES.clear(); for (const p of m.mines) BUILD_MINES.add(p[0] + ',' + p[1]);
-  BUILD_FILE = m.file[0] + ',' + m.file[1]; refreshBuilder();
+  BUILD_FILE = m.file[0] + ',' + m.file[1];
+  refreshBuilder();
+  $('builderErr').style.color = 'var(--safe)';
+  $('builderErr').textContent = `Loaded "${m.name}" (${m.mines.length} mines, file at (${BUILD_FILE}))`;
+  setTimeout(() => { $('builderErr').style.color = ''; }, 2500);
 }
-async function runSaved(idx) { loadSaved(idx); await runManualMap(true); }
+async function runSaved(idx) {
+  loadSaved(idx);
+  await runManualMap(true);
+}
 async function deleteSaved(idx) {
   const m = SAVED_MAPS[idx]; if (!m) return;
   await fetch('/api/delete_map', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: m.name }) });
@@ -1612,14 +1661,14 @@ def api_run_random():
 def api_manual_run():
     try:
         body = request.get_json(force=True)
-        mines = body.get("mines", [])
+        mines = body.get("mines")
         file_pos = body.get("file")
         intel_mode = body.get("intel_mode", "matched")
-        if not mines or not file_pos:
-            return jsonify({"error": "Must provide 'mines' and 'file'."}), 400
-        if len(mines) < 3 or len(mines) > 5:
-            return jsonify({"error": f"Need 3–5 mines, got {len(mines)}."}), 400
+        if mines is None or not file_pos:
+            return jsonify({"error": "Must provide 'mines' (list) and 'file' ([row,col])."}), 400
         file_tuple = tuple(file_pos)
+        if file_tuple == (1, 1):
+            return jsonify({"error": "File cannot be placed on Mission Point (1,1)."}), 400
         for m in mines:
             if tuple(m) == file_tuple:
                 return jsonify({"error": "Mine and file cannot share a cell."}), 400
@@ -1697,11 +1746,11 @@ def api_save_map():
     try:
         body = request.get_json(force=True)
         name = body.get("name", "").strip()
-        mines = body.get("mines", [])
+        mines = body.get("mines")
         file_pos = body.get("file")
         if not name:
             return jsonify({"error": "Map name is required."}), 400
-        if not mines or not file_pos:
+        if mines is None or not file_pos:
             return jsonify({"error": "mines and file are required."}), 400
         os.makedirs(CUSTOM_MAPS_DIR, exist_ok=True)
         safe_name = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in name)[:60]
