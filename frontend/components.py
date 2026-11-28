@@ -365,3 +365,196 @@ def get_ml_summary() -> Dict[str, Any]:
         "reg_results": bundle.get("reg_results", {}),
         "reg_resid_std": bundle.get("reg_resid_std"),
     }
+
+
+_DARK_PLOT_CACHE: Dict[str, bytes] = {}
+_ML_EVAL_CACHE: Dict[str, Any] = {}
+
+
+def _get_ml_eval_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    if "clf_info" not in _ML_EVAL_CACHE or "reg_info" not in _ML_EVAL_CACHE:
+        from ml.classifier import evaluate_and_fit_classifier
+        from ml.spatial import evaluate_and_fit_regression
+
+        ih_path = os.path.join(ROOT_DIR, "data", "intel_history.csv")
+        pc_path = os.path.join(ROOT_DIR, "data", "ping_calibration.csv")
+        _ML_EVAL_CACHE["clf_info"] = evaluate_and_fit_classifier(ih_path)
+        _ML_EVAL_CACHE["reg_info"] = evaluate_and_fit_regression(pc_path)
+    return _ML_EVAL_CACHE["clf_info"], _ML_EVAL_CACHE["reg_info"]
+
+
+def render_dark_ml_plot(plot_name: str) -> bytes:
+    """
+    Render clean dark-themed (#131822) Matplotlib PNG charts using the
+    tactical palette (#E5B84B, #38BDF8, #22C55E, #EF4444) without touching `ml/`.
+    """
+    if plot_name in _DARK_PLOT_CACHE:
+        return _DARK_PLOT_CACHE[plot_name]
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
+    from sklearn.metrics import confusion_matrix, roc_auc_score, roc_curve
+    from ml.spatial import cluster_sigint_pings, trilaterate_listening_posts
+
+    clf_info, reg_info = _get_ml_eval_cache()
+
+    BG = "#131822"
+    AX_BG = "#0B0E14"
+    BORDER = "#232B3A"
+    TXT = "#E2E8F0"
+    MUTED = "#94A3B8"
+    GOLD = "#E5B84B"
+    INFO = "#38BDF8"
+    SAFE = "#22C55E"
+    DANGER = "#EF4444"
+    PURPLE = "#A78BFA"
+
+    def style_ax(ax: Any, title: str) -> None:
+        ax.set_facecolor(AX_BG)
+        for spine in ax.spines.values():
+            spine.set_color(BORDER)
+            spine.set_linewidth(1.0)
+        ax.tick_params(colors=MUTED, labelsize=8.5)
+        ax.xaxis.label.set_color(MUTED)
+        ax.yaxis.label.set_color(MUTED)
+        ax.set_title(title, color=TXT, fontsize=10.5, fontweight="bold", pad=10)
+        ax.grid(color=BORDER, alpha=0.5, linewidth=0.7)
+
+    buf = io.BytesIO()
+
+    if plot_name == "roc":
+        y_true = clf_info["y_true"]
+        oof_store = clf_info["oof_store"]
+        best_name = clf_info["best_clf_name"]
+        palette = [GOLD, INFO, SAFE, PURPLE, DANGER]
+
+        fig, ax = plt.subplots(figsize=(6.2, 4.0), dpi=150, facecolor=BG)
+        for idx, (name, probs) in enumerate(oof_store.items()):
+            fpr, tpr, _ = roc_curve(y_true, probs)
+            auc = roc_auc_score(y_true, probs)
+            is_best = name == best_name
+            ax.plot(
+                fpr,
+                tpr,
+                color=palette[idx % len(palette)],
+                linewidth=2.5 if is_best else 1.4,
+                linestyle="-" if is_best else "--",
+                alpha=1.0 if is_best else 0.8,
+                label=f"{name} ({auc:.3f})",
+            )
+        ax.plot([0, 1], [0, 1], color="#475569", linestyle=":", linewidth=1.1)
+        ax.set_xlabel("False Positive Rate", fontsize=9)
+        ax.set_ylabel("True Positive Rate", fontsize=9)
+        style_ax(ax, "5-Fold OOF ROC Curves (intel_history.csv)")
+        leg = ax.legend(fontsize=8, loc="lower right", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
+        leg.get_frame().set_alpha(0.92)
+        fig.tight_layout()
+        fig.savefig(buf, format="png", facecolor=BG)
+        plt.close(fig)
+
+    elif plot_name == "cost_cm":
+        y_true = clf_info["y_true"]
+        best_name = clf_info["best_clf_name"]
+        best_oof = clf_info["oof_store"][best_name]
+        thresh_info = clf_info["thresh_info"]
+        tau_opt = thresh_info["empirical_tau"]
+
+        fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.8), dpi=150, facecolor=BG)
+
+        # Confusion matrix
+        ax0 = axes[0]
+        cm = confusion_matrix(y_true, (best_oof >= tau_opt).astype(int))
+        cmap = LinearSegmentedColormap.from_list("tac", ["#0B0E14", "#1E3A5F", INFO])
+        ax0.imshow(cm, cmap=cmap)
+        ax0.set_xticks([0, 1])
+        ax0.set_yticks([0, 1])
+        ax0.set_xticklabels(["Pred 0", "Pred 1"])
+        ax0.set_yticklabels(["True 0", "True 1"])
+        style_ax(ax0, f"Confusion Matrix (τ*={tau_opt:.2f})")
+        ax0.grid(False)
+        for i in range(2):
+            for j in range(2):
+                c_txt = "#0B0E14" if cm[i, j] > cm.max() * 0.65 else TXT
+                ax0.text(j, i, str(cm[i, j]), ha="center", va="center", color=c_txt, fontsize=12, fontweight="bold")
+
+        # Cost threshold sweep
+        ax1 = axes[1]
+        ax1.plot(thresh_info["sweep_taus"], thresh_info["sweep_costs"], color=INFO, linewidth=2.2, label="Expected Cost")
+        ax1.axvline(tau_opt, color=DANGER, linestyle="--", linewidth=1.6, label=f"Emp τ*={tau_opt:.2f}")
+        ax1.axvline(thresh_info["analytical_tau"], color=SAFE, linestyle=":", linewidth=1.6, label=f"Analyt τ*={thresh_info['analytical_tau']:.2f}")
+        ax1.axvline(0.5, color=GOLD, linestyle="-.", alpha=0.8, linewidth=1.2, label="Naive 0.50")
+        ax1.set_xlabel("Threshold (τ)", fontsize=9)
+        ax1.set_ylabel("Expected Cost", fontsize=9)
+        style_ax(ax1, "Asymmetric Cost Sweep")
+        leg = ax1.legend(fontsize=7.5, loc="upper right", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
+        leg.get_frame().set_alpha(0.92)
+
+        fig.tight_layout()
+        fig.savefig(buf, format="png", facecolor=BG)
+        plt.close(fig)
+
+    elif plot_name == "regression":
+        pc = reg_info["cal_df"]
+        reg_oof = reg_info["reg_oof"]
+        best_reg_name = reg_info["best_reg_name"]
+
+        fig, ax = plt.subplots(figsize=(6.2, 4.0), dpi=150, facecolor=BG)
+        ax.scatter(pc["distance"], reg_oof, alpha=0.75, s=26, color=INFO, edgecolors="#0B0E14", linewidths=0.4, label="OOF Predictions")
+        lims = [0, max(pc["distance"].max(), reg_oof.max()) + 0.5]
+        ax.plot(lims, lims, color=GOLD, linestyle="--", linewidth=1.6, label="Ideal y = x")
+        rmse = float(np.sqrt(np.mean((pc["distance"].values - reg_oof) ** 2)))
+        ax.set_xlabel("True Distance (cells)", fontsize=9)
+        ax.set_ylabel("OOF Predicted Distance", fontsize=9)
+        style_ax(ax, f"Calibration Regression: {best_reg_name} (RMSE={rmse:.3f})")
+        leg = ax.legend(fontsize=8, loc="upper left", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
+        leg.get_frame().set_alpha(0.92)
+        fig.tight_layout()
+        fig.savefig(buf, format="png", facecolor=BG)
+        plt.close(fig)
+
+    elif plot_name == "spatial":
+        fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.8), dpi=150, facecolor=BG)
+        heat_cmap = LinearSegmentedColormap.from_list("tac_heat", ["#0B0E14", "#1E293B", GOLD, DANGER])
+
+        for idx, mname in enumerate(["map_A", "map_B"]):
+            ax = axes[idx]
+            pings_path = os.path.join(ROOT_DIR, "maps", mname, "sigint_pings.csv")
+            lp_path = os.path.join(ROOT_DIR, "maps", mname, "listening_posts.csv")
+            if os.path.exists(pings_path) and os.path.exists(lp_path):
+                pings = pd.read_csv(pings_path)
+                lp = pd.read_csv(lp_path)
+                sig_res = cluster_sigint_pings(pings_path)
+                trilat = trilaterate_listening_posts(
+                    lp_path, reg_info["reg_model"], reg_info["reg_resid_std"]
+                )
+                grid_p = np.zeros((SIZE, SIZE))
+                for (r, c), v in trilat["grid_probs"].items():
+                    grid_p[r - 1, c - 1] = v
+                ax.imshow(grid_p, origin="lower", extent=[0.5, 8.5, 0.5, 8.5], cmap=heat_cmap, alpha=0.9)
+                labels = sig_res["labels"]
+                noise_mask = labels == -1
+                ax.scatter(pings.loc[noise_mask, "x"], pings.loc[noise_mask, "y"], c=MUTED, s=16, marker="x", label="Noise")
+                ax.scatter(pings.loc[~noise_mask, "x"], pings.loc[~noise_mask, "y"], c=INFO, edgecolors="#0B0E14", s=24, label="Cluster")
+                ax.scatter(lp["col"], lp["row"], c=SAFE, marker="^", s=55, edgecolors="#0B0E14", label="Posts")
+                ax.set_xlim(0.5, 8.5)
+                ax.set_ylim(0.5, 8.5)
+                ax.set_xticks(range(1, 9))
+                ax.set_yticks(range(1, 9))
+                ax.set_xlabel("Col (x)", fontsize=8.5)
+                ax.set_ylabel("Row (y)", fontsize=8.5)
+                style_ax(ax, f"{mname}: Spatial Fusion")
+                ax.grid(color=BORDER, alpha=0.35, linewidth=0.6)
+                leg = ax.legend(fontsize=7, loc="upper right", facecolor=BG, edgecolor=BORDER, labelcolor=TXT)
+                leg.get_frame().set_alpha(0.88)
+
+        fig.tight_layout()
+        fig.savefig(buf, format="png", facecolor=BG)
+        plt.close(fig)
+    else:
+        raise ValueError(f"Unknown plot name: {plot_name}")
+
+    data = buf.getvalue()
+    _DARK_PLOT_CACHE[plot_name] = data
+    return data
