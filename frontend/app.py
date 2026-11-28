@@ -299,14 +299,55 @@ HTML_UI = r"""<!DOCTYPE html>
       color: #CBD5E1; max-height: 360px; overflow: auto;
     }
 
-    /* ── Saved Maps ── */
-    .map-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-    .map-item { background: var(--card-2); border: 1px solid var(--border); border-radius: var(--rs); padding: 10px; text-align: center; }
-    .map-item-name { font-weight: 600; font-size: 12px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    /* ── Saved Maps Library (Infinite) ── */
+    .lib-header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .lib-search {
+      flex: 1; min-width: 140px; background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: var(--rs); padding: 6px 10px; font-size: 12px; font-family: var(--sans);
+    }
+    .lib-search:focus { outline: none; border-color: var(--gold); }
+    .lib-search::placeholder { color: var(--dim); }
+    .lib-sort {
+      background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: var(--rs); padding: 6px 10px; font-size: 11.5px; font-family: var(--sans);
+    }
+    .lib-count {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 22px; height: 22px; border-radius: 999px;
+      background: rgba(229,184,75,.15); border: 1px solid rgba(229,184,75,.4);
+      font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--gold); padding: 0 7px;
+    }
+    .lib-scroll {
+      max-height: 520px; overflow-y: auto; overflow-x: hidden;
+      scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+      padding-right: 4px; margin-top: 10px;
+    }
+    .lib-scroll::-webkit-scrollbar { width: 6px; }
+    .lib-scroll::-webkit-scrollbar-track { background: transparent; }
+    .lib-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+    .map-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 10px; }
+    .map-item {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: var(--rs);
+      padding: 10px; text-align: center; transition: border-color .15s, transform .1s;
+    }
+    .map-item:hover { border-color: rgba(229,184,75,.45); transform: translateY(-1px); }
+    .map-item-name {
+      font-weight: 600; font-size: 12px; margin-bottom: 6px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      cursor: pointer;
+    }
+    .map-item-name:hover { color: var(--gold); text-decoration: underline; }
     .mini-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 1px; width: 64px; height: 64px; margin: 0 auto 6px; }
     .mini-c { background: #1B2332; border-radius: 1px; }
     .mini-c.m { background: var(--danger); }
     .mini-c.f { background: var(--gold); }
+    .map-actions { display: flex; gap: 4px; justify-content: center; flex-wrap: wrap; }
+    .map-actions .btn { padding: 4px 8px; font-size: 11px; }
+    .lib-empty {
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 32px 16px; color: var(--dim); text-align: center; gap: 8px;
+    }
+    .lib-empty-icon { font-size: 32px; opacity: 0.5; }
 
     /* ── Upload & JSON ── */
     .upload-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 12px; }
@@ -651,14 +692,26 @@ HTML_UI = r"""<!DOCTYPE html>
         <div id="builderErr" class="err" style="text-align:center;"></div>
       </div>
 
-      <!-- Right: Saved Custom Maps Library -->
+      <!-- Right: Saved Custom Maps Library (Infinite) -->
       <div class="card">
         <div class="card-hd">
-          <span class="card-title">My Saved Maps Library</span>
-          <button class="btn" onclick="refreshMapLibrary()">Refresh</button>
+          <span class="card-title">My Saved Maps Library <span class="lib-count" id="mapCount">0</span></span>
         </div>
-        <div class="map-grid" id="mapLibrary">
-          <div class="muted-note">Loading saved maps…</div>
+        <div class="lib-header">
+          <input class="lib-search" id="mapSearch" type="text" placeholder="🔍 Search maps…" oninput="filterMapLibrary()" />
+          <select class="lib-sort" id="mapSort" onchange="refreshMapLibrary()">
+            <option value="name-asc">Name A→Z</option>
+            <option value="name-desc">Name Z→A</option>
+            <option value="mines-asc">Mines ↑</option>
+            <option value="mines-desc">Mines ↓</option>
+            <option value="newest" selected>Newest First</option>
+          </select>
+          <button class="btn" onclick="refreshMapLibrary()" title="Refresh">↻</button>
+        </div>
+        <div class="lib-scroll">
+          <div class="map-grid" id="mapLibrary">
+            <div class="lib-empty"><span class="lib-empty-icon">🗺️</span>No saved maps yet.<br>Build a map and hit <b>Save Map</b>.</div>
+          </div>
         </div>
       </div>
     </div>
@@ -727,13 +780,26 @@ HTML_UI = r"""<!DOCTYPE html>
 <!-- Save Map Modal -->
 <div id="saveModal" class="modal-backdrop hidden">
   <div class="modal-box">
-    <div class="card-title" style="margin-bottom:10px;">Save Custom Map</div>
+    <div class="card-title" id="saveModalTitle" style="margin-bottom:10px;">Save Custom Map</div>
     <input id="saveMapName" type="text" placeholder="Enter map name…" style="width:100%;margin-bottom:12px;" />
     <div style="display:flex;justify-content:flex-end;gap:8px;">
       <button class="btn" onclick="closeSaveModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="confirmSaveMap()">Save</button>
+      <button class="btn btn-primary" id="saveModalOk" onclick="confirmSaveMap()">Save</button>
     </div>
     <div id="saveModalErr" class="err"></div>
+  </div>
+</div>
+
+<!-- Rename Map Modal -->
+<div id="renameModal" class="modal-backdrop hidden">
+  <div class="modal-box">
+    <div class="card-title" style="margin-bottom:10px;">Rename Map</div>
+    <input id="renameMapInput" type="text" placeholder="New map name…" style="width:100%;margin-bottom:12px;" />
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button class="btn" onclick="closeRenameModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="confirmRename()">Rename</button>
+    </div>
+    <div id="renameErr" class="err"></div>
   </div>
 </div>
 
@@ -758,6 +824,7 @@ let BUILD_MINES = new Set();
 let BUILD_FILE = null;
 let TOOL = 'mine';
 let SAVED_MAPS = [];
+let RENAME_IDX = -1;
 const BLOCKED = new Set(['1,1', '1,2', '2,1']);
 
 function initAxes(rowId, colId) {
@@ -1530,9 +1597,37 @@ async function confirmSaveMap() {
 
 async function refreshMapLibrary() {
   SAVED_MAPS = await (await fetch('/api/list_maps')).json();
+  const sort = $('mapSort') ? $('mapSort').value : 'newest';
+  SAVED_MAPS = sortMaps(SAVED_MAPS, sort);
+  $('mapCount').textContent = SAVED_MAPS.length;
+  renderMapLibrary();
+}
+function sortMaps(maps, mode) {
+  const sorted = [...maps];
+  switch (mode) {
+    case 'name-asc': sorted.sort((a,b) => a.name.localeCompare(b.name)); break;
+    case 'name-desc': sorted.sort((a,b) => b.name.localeCompare(a.name)); break;
+    case 'mines-asc': sorted.sort((a,b) => a.mines.length - b.mines.length); break;
+    case 'mines-desc': sorted.sort((a,b) => b.mines.length - a.mines.length); break;
+    case 'newest': sorted.reverse(); break;
+  }
+  return sorted;
+}
+function filterMapLibrary() {
+  renderMapLibrary();
+}
+function renderMapLibrary() {
   const box = $('mapLibrary');
-  if (!SAVED_MAPS.length) { box.innerHTML = '<div class="muted-note">No saved maps yet.</div>'; return; }
-  box.innerHTML = SAVED_MAPS.map((m, idx) => {
+  const q = ($('mapSearch') ? $('mapSearch').value : '').toLowerCase().trim();
+  const filtered = q ? SAVED_MAPS.filter(m => m.name.toLowerCase().includes(q) || `${m.mines.length}`.includes(q)) : SAVED_MAPS;
+  if (!filtered.length) {
+    box.innerHTML = q
+      ? '<div class="lib-empty"><span class="lib-empty-icon">🔍</span>No maps match your search.</div>'
+      : '<div class="lib-empty"><span class="lib-empty-icon">🗺️</span>No saved maps yet.<br>Build a map and hit <b>Save Map</b>.</div>';
+    return;
+  }
+  box.innerHTML = filtered.map((m) => {
+    const origIdx = SAVED_MAPS.indexOf(m);
     const ms = new Set(m.mines.map(x => x[0] + ',' + x[1])), fk = m.file[0] + ',' + m.file[1];
     let cells = '';
     for (let r = 8; r >= 1; r--) for (let c = 1; c <= 8; c++) {
@@ -1541,13 +1636,14 @@ async function refreshMapLibrary() {
     }
     const safeName = String(m.name).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     return `<div class="map-item">
-      <div class="map-item-name">${safeName}</div>
+      <div class="map-item-name" title="Click to rename" onclick="openRenameModal(${origIdx})">${safeName}</div>
       <div class="mini-grid">${cells}</div>
       <div class="mono muted-note" style="font-size:10.5px;margin-bottom:8px;">${m.mines.length}M · F(${fk})</div>
-      <div class="btn-group" style="justify-content:center;">
-        <button class="btn" onclick="loadSaved(${idx})">Load</button>
-        <button class="btn btn-primary" onclick="runSaved(${idx})">Run</button>
-        <button class="btn btn-danger" onclick="deleteSaved(${idx})">×</button>
+      <div class="map-actions">
+        <button class="btn" onclick="loadSaved(${origIdx})" title="Load into builder">Load</button>
+        <button class="btn btn-primary" onclick="runSaved(${origIdx})" title="Run mission">Run</button>
+        <button class="btn" onclick="duplicateSaved(${origIdx})" title="Duplicate map">⧉</button>
+        <button class="btn btn-danger" onclick="deleteSaved(${origIdx})" title="Delete map">×</button>
       </div>
     </div>`;
   }).join('');
@@ -1567,7 +1663,46 @@ async function runSaved(idx) {
 }
 async function deleteSaved(idx) {
   const m = SAVED_MAPS[idx]; if (!m) return;
+  if (!confirm(`Delete "${m.name}"?`)) return;
   await fetch('/api/delete_map', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: m.name }) });
+  refreshMapLibrary();
+}
+
+async function duplicateSaved(idx) {
+  const m = SAVED_MAPS[idx]; if (!m) return;
+  const newName = m.name + ' (copy)';
+  const res = await fetch('/api/save_map', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: newName, mines: m.mines, file: m.file }),
+  });
+  const json = await res.json();
+  if (json.error) { alert(json.error); return; }
+  refreshMapLibrary();
+}
+
+function openRenameModal(idx) {
+  RENAME_IDX = idx;
+  const m = SAVED_MAPS[idx]; if (!m) return;
+  $('renameMapInput').value = m.name;
+  $('renameErr').textContent = '';
+  $('renameModal').classList.remove('hidden');
+  $('renameMapInput').focus();
+  $('renameMapInput').select();
+}
+function closeRenameModal() { $('renameModal').classList.add('hidden'); RENAME_IDX = -1; }
+async function confirmRename() {
+  if (RENAME_IDX < 0) return;
+  const m = SAVED_MAPS[RENAME_IDX];
+  const newName = $('renameMapInput').value.trim();
+  if (!newName) { $('renameErr').textContent = 'Name cannot be empty.'; return; }
+  if (newName === m.name) { closeRenameModal(); return; }
+  const res = await fetch('/api/rename_map', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ old_name: m.name, new_name: newName }),
+  });
+  const json = await res.json();
+  if (!res.ok || json.error) { $('renameErr').textContent = json.error || 'Rename failed'; return; }
+  closeRenameModal();
   refreshMapLibrary();
 }
 
@@ -1634,7 +1769,7 @@ def api_run_random():
         for c in range(1, 9)
         if (r, c) not in ((1, 1), (1, 2), (2, 1))
     ]
-    n_mines = rng.choice([3, 4, 5])
+    n_mines = rng.choice([3, 4, 5, 6, 7, 8])
     picked = rng.sample(candidates, n_mines + 1)
     mines_list = [list(x) for x in picked[:n_mines]]
     file_list = list(picked[-1])
@@ -1794,6 +1929,42 @@ def api_delete_map():
                     if data.get("name") == name:
                         os.remove(path)
                         return jsonify({"ok": True})
+                except Exception:
+                    pass
+        return jsonify({"error": "Map not found."}), 404
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/rename_map", methods=["POST"])
+def api_rename_map():
+    try:
+        body = request.get_json(force=True)
+        old_name = body.get("old_name", "").strip()
+        new_name = body.get("new_name", "").strip()
+        if not old_name or not new_name:
+            return jsonify({"error": "Both old_name and new_name are required."}), 400
+        if not os.path.isdir(CUSTOM_MAPS_DIR):
+            return jsonify({"error": "Map not found."}), 404
+        for fname in os.listdir(CUSTOM_MAPS_DIR):
+            if fname.endswith(".json"):
+                path = os.path.join(CUSTOM_MAPS_DIR, fname)
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        data = json.load(f)
+                    if data.get("name") == old_name:
+                        data["name"] = new_name
+                        safe_name = "".join(
+                            c if c.isalnum() or c in (" ", "-", "_") else "_"
+                            for c in new_name
+                        )[:60]
+                        new_fname = safe_name.replace(" ", "_") + ".json"
+                        new_path = os.path.join(CUSTOM_MAPS_DIR, new_fname)
+                        with open(new_path, "w", encoding="utf-8") as f:
+                            json.dump(data, f, indent=2)
+                        if os.path.abspath(path) != os.path.abspath(new_path):
+                            os.remove(path)
+                        return jsonify({"ok": True, "new_name": new_name})
                 except Exception:
                     pass
         return jsonify({"error": "Map not found."}), 404
